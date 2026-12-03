@@ -247,15 +247,49 @@ def with_progress(fetch):
         bar.empty()
         raise
 
+import json
+from pathlib import Path
+import streamlit.components.v1 as components
+
+storage_component=components.declare_component('watch_storage',path=str(Path(__file__).parent/'watch_storage'))
+def normalize_watch(value):
+    if not isinstance(value,dict): return {}
+    return {str(c):str(g).strip()[:40] or '默认分组' for c,g in list(value.items())[:100] if re.fullmatch(r'\d{6}',str(c)) and isinstance(g,str)}
+
+def save_watch(data):
+    st.session_state['watch_data']=normalize_watch(data)
+    st.session_state['watch_pending']=st.session_state['watch_data'].copy()
+    st.session_state['watch_revision']=st.session_state.get('watch_revision',0)+1
+    st.query_params['watch']=','.join(st.session_state['watch_data'])
+
+def init_watch():
+    pending=st.session_state.get('watch_pending')
+    revision=st.session_state.get('watch_revision',0)
+    reply=storage_component(pending=pending,revision=revision,key='watch_storage',default=None)
+    if reply is None:
+        st.caption('正在读取本机收藏…'); st.stop()
+    if not reply.get('ok'):
+        st.warning('浏览器收藏存储不可用，请保存网址或导出备份。')
+    if 'watch_data' not in st.session_state:
+        stored=reply.get('data') if reply.get('ok') else None
+        data=normalize_watch(stored) if stored is not None else {c:'默认分组' for c in codes(st.query_params.get('watch',''))[:100]}
+        # Explicit URL can import older favorites without deleting local ones.
+        for c in codes(st.query_params.get('watch','')):
+            if len(data)<100: data.setdefault(c,'默认分组')
+        st.session_state['watch_data']=data
+        if reply.get('ok') and data!=stored: save_watch(data); st.rerun()
+    if pending is not None and reply.get('ack')==revision and reply.get('ok'):
+        st.session_state.pop('watch_pending',None)
+
 def favorites():
-    return codes(st.query_params.get('watch',''))
+    return list(st.session_state.get('watch_data',{}))
 
 def change_favorites(add=(),remove=()):
-    current=[c for c in favorites() if c not in remove]
-    current=list(dict.fromkeys(current+list(add)))
-    if len(current)>100:
-        st.warning('自选最多100只'); return
-    st.query_params['watch']=','.join(current)
+    data=st.session_state.get('watch_data',{}).copy()
+    for c in remove: data.pop(c,None)
+    for c in add: data.setdefault(c,'默认分组')
+    if len(data)>100: st.warning('自选最多100只'); return
+    save_watch(data)
     st.session_state.pop('watch_result',None)
 
 def favorite_button(code,key):
@@ -266,7 +300,18 @@ def favorite_button(code,key):
 
 def watch_page(years):
     pool=favorites()
-    st.caption('收藏保存在当前网址中，请收藏或保存更新后的网址。页面打开时每日尝试更新；关闭网页后不会后台运行。')
+    st.caption('收藏保存在当前浏览器；清除网站数据或更换设备可能丢失，请定期备份。关闭网页后不会后台运行。')
+    data=st.session_state['watch_data']
+    with st.expander('收藏管理与备份'):
+        st.download_button('导出收藏备份',json.dumps(data,ensure_ascii=False,indent=2),'watchlist.json',mime='application/json')
+        backup=st.file_uploader('恢复收藏备份',type=['json'],key='watch_backup')
+        if backup and st.button('合并备份'):
+            try:
+                incoming=normalize_watch(json.loads(backup.getvalue()))
+                merged={**data,**incoming}
+                if len(merged)>100: st.warning('超过100只，请减少收藏。')
+                else: save_watch(merged); st.session_state.pop('watch_result',None); st.rerun()
+            except Exception: st.error('备份格式无效')
     if not pool:
         st.info('暂无自选股，请从个股或批量查询添加。'); return
     day=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d')
@@ -278,7 +323,9 @@ def watch_page(years):
         def fetch(c):
             try:
                 x=stock(c,_shared_bond=shared); a=x.dropna(subset=['erp']).iloc[-1]
-                return c,x,{'代码':c,'ERP':a.erp,'历史分位':a['rank'],'日期':date_label(a.name),'状态':'成功'}
+                prev=x.dropna(subset=['erp']).iloc[:-1]
+                b=prev.iloc[-1] if len(prev) else None
+                return c,x,{'代码':c,'ERP':a.erp,'历史分位':a['rank'],'ERP日变化':a.erp-b.erp if b is not None else np.nan,'分位日变化':a['rank']-b['rank'] if b is not None else np.nan,'日期':date_label(a.name),'状态':'成功'}
             except Exception as e:
                 return c,None,{'代码':c,'状态':str(e)[:120]}
         with ThreadPoolExecutor(max_workers=min(5,len(pool))) as executor:
@@ -290,23 +337,34 @@ def watch_page(years):
         st.session_state['watch_result']=saved
     names,_=stock_names(); table=saved[2].copy(); histories=saved[3]
     table.insert(0,'名称',table['代码'].map(names).fillna(table['代码']))
-    order=st.selectbox('自选排序',['收藏顺序','ERP','历史分位'],key='watch_order')
+    table['分组']=table['代码'].map(data)
+    group=st.selectbox('查看分组',['全部分组']+sorted(set(data.values())),key='watch_group')
+    order=st.selectbox('自选排序',['收藏顺序','ERP','历史分位','ERP日变化','分位日变化'],key='watch_order')
     if order in table: table=table.sort_values(order,ascending=False,na_position='last')
     else: table=table.set_index('代码').reindex(pool).reset_index()
+    if group!='全部分组': table=table[table['分组']==group]
     table=table.reset_index(drop=True)
-    display=table[[c for c in ['名称','ERP','历史分位','代码','日期','状态'] if c in table]].copy()
+    if table.empty: st.info('此分组暂无股票'); return
+    display=table[[c for c in ['名称','ERP','历史分位','ERP日变化','分位日变化','分组','代码','日期','状态'] if c in table]].copy()
     for col in ['ERP','历史分位']:
         if col in display: display[col]=display[col].map(lambda v:f'{v:.2f}%' if pd.notna(v) else '—')
+    for col in ['ERP日变化','分位日变化']:
+        if col in display: display[col]=display[col].map(lambda v:f'{v:+.2f}' if pd.notna(v) else '—')
+    st.caption('日变化单位：百分点；与上一有效ERP日期比较。')
     st.caption(f'本次查询日期：{saved[1]}｜成功 {len(histories)}/{len(pool)}')
-    event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='watch_table_'+order+'_'+','.join(pool))
-    fallback=st.selectbox('选择自选股票',pool,format_func=lambda c:f'{names.get(c,c)} {c}',key='watch_detail')
+    event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='watch_table_'+order+'_'+group+'_'+','.join(pool))
+    fallback=st.selectbox('选择自选股票',table['代码'].tolist(),format_func=lambda c:f'{names.get(c,c)} {c}',key='watch_detail')
     selected=event.selection.rows
     code=table.iloc[selected[0]]['代码'] if selected and selected[0]<len(table) else fallback
+    new_group=st.text_input('移动至分组（可输入新分组）',value=data.get(code,'默认分组'),max_chars=40,key='group_'+code)
+    if st.button('保存分组',key='save_group_'+code):
+        updated=data.copy(); updated[code]=new_group.strip() or '默认分组'; save_watch(updated); st.rerun()
     favorite_button(code,'watch_remove')
     if code in histories: show(histories[code],names.get(code,code),years)
     else: st.warning('该股票本次未获取有效行情，可手动刷新。')
 
-st.markdown('### 股债性价比 V5.7')
+init_watch()
+st.markdown('### 股债性价比 V5.8')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 mode=st.radio('功能',['大盘','个股','批量导入','我的自选','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')

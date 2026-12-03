@@ -1,0 +1,5 @@
+<!doctype html><html><body><script>
+const key='erp-watch-v58';
+function send(type, extra={}){parent.postMessage({isStreamlitMessage:true,type,...extra},'*');}
+window.addEventListener('message',e=>{if(e.source!==parent||e.data.type!=='streamlit:render')return; const a=e.data.args;try{if(a.pending!==null){localStorage.setItem(key,JSON.stringify(a.pending));} const raw=localStorage.getItem(key);send('streamlit:setComponentValue',{value:{ok:true,data:raw?JSON.parse(raw):null,ack:a.pending!==null?a.revision:null},dataType:'json'});}catch(err){send('streamlit:setComponentValue',{value:{ok:false,error:String(err)},dataType:'json'});}send('streamlit:setFrameHeight',{height:0});});send('streamlit:componentReady',{apiVersion:1});send('streamlit:setFrameHeight',{height:0});
+</script></body></html>

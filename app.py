@@ -142,7 +142,8 @@ def chart(x,title):
     f=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[.59,.41],vertical_spacing=.06)
     red='#a33d50'; blue='#739acb'
     f.add_trace(go.Scatter(x=x.index,y=x.close,name=title,line=dict(color=red,width=1.5)),row=1,col=1)
-    zone=x.z.where(x.get('prior_count',252)>=252).map(lambda v: 1 if v>=1 else -1 if v<=-1 else 0)
+    eligible=x['prior_count'].ge(252) if 'prior_count' in x else x.z.notna()
+    zone=x.z.where(eligible).map(lambda v: 1 if v>=1 else -1 if v<=-1 else 0)
     groups=zone.ne(zone.shift()).cumsum()
     for _,g in zone.groupby(groups):
         if g.iloc[0]:
@@ -173,7 +174,7 @@ def show(x,title,years):
     summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
     with st.expander('导出数据'):
         st.download_button('下载 CSV',x.to_csv().encode('utf-8-sig'),'data.csv')
-st.markdown('### 股债性价比 V5')
+st.markdown('### 股债性价比 V5.2')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 mode=st.radio('功能',['大盘','个股','批量导入','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')

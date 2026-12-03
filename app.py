@@ -566,6 +566,7 @@ def stock_online(code,adjust="",_shared_bond=None):
     except Exception as e:
         raise RuntimeError('股价已获取（'+source+'），但估值或国债数据失败：'+str(e)) from e
     x.attrs['price_source']=source
+    x.attrs['stock_code']=code
     x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')
     return x
 def bond():
@@ -575,7 +576,7 @@ def market():
     return snapshot('market:000985',market_online)
 
 def stock(code,adjust="",_shared_bond=None):
-    return snapshot('stock:v681:'+code+':'+(adjust or 'raw'),lambda:stock_online(code,adjust,_shared_bond))
+    return snapshot('stock:v682:'+code+':'+(adjust or 'raw'),lambda:stock_online(code,adjust,_shared_bond))
 
 def date_label(value):
     d=pd.Timestamp(value)
@@ -753,12 +754,84 @@ def multi_period_panel(x):
         st.write(f'🔍 **多周期解读：** {len(eligible)} 个可比较周期中，当前ERP高于 {above} 个均值、低于 {below} 个均值。'+('各周期均显示相对历史平均水平更高的估值吸引力。' if above==len(eligible) else '各周期均显示相对历史平均水平较低的估值吸引力。' if below==len(eligible) else '各周期估值中枢存在差异，需结合盈利和利率变化观察。'))
     st.caption('至少252个此前有效样本才计算；标准差为样本标准差。覆盖仅检查历史起点，不保证交易日完整。周期重叠，不是独立信号；均值不保证回归。原走势图及回测仍采用原10年滚动口径。')
 
+@st.cache_data(ttl=900,show_spinner=False)
+def alternative_history(code):
+    # Separate valuation series: never substitute for ERP or mix metric definitions.
+    errors=[]; series={}; sources={}
+    try:
+        raw=em_pages('RPT_VALUEANALYSIS_DET','SECURITY_CODE,TRADE_DATE,PB_MRQ,PS_TTM','TRADE_DATE',f'(SECURITY_CODE="{code}")')
+        if not raw.SECURITY_CODE.astype(str).str.zfill(6).eq(code).all(): raise ValueError('股票身份不符')
+        for col,key in [('PB_MRQ','PB'),('PS_TTM','PS')]:
+            if col in raw:
+                v=clean(raw,{'TRADE_DATE':'date',col:'value'}).set_index('date').value
+                if v.gt(0).any(): series[key]=v; sources[key]='东方财富原始API '+col
+    except Exception as e: errors.append('东方财富：'+str(e)[:120])
+    for key,indicator in [('PB','市净率'),('PS','市销率(TTM)')]:
+        if key in series: continue
+        try:
+            raw=call_api(['stock_zh_valuation_baidu'],symbol=code,indicator=indicator,period='全部')
+            v=clean(raw,{'date':'date','value':'value'}).set_index('date').value
+            if not v.gt(0).any(): raise ValueError('无正数估值')
+            series[key]=v; sources[key]='百度股市通 '+indicator
+        except Exception as e: errors.append(key+'：'+str(e)[:120])
+    return series,sources,errors
+
+def alternative_stats(v):
+    v=v.sort_index().where(lambda a:np.isfinite(a)&a.gt(0))
+    today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
+    v=v.loc[v.index<today]
+    if not v.notna().any(): return v,None
+    r=v.rolling('3652D',min_periods=252,closed='left')
+    frame=pd.DataFrame({'value':v,'mean':r.mean(),'std':r.std(),'rank':rank(v,252)})
+    frame.loc[v.isna(),['mean','std','rank']]=np.nan
+    return frame,frame.loc[v.last_valid_index()]
+
+def alternative_panel(code, x=None):
+    st.markdown('#### 🌸 PB / PS 替代估值（大白话）')
+    st.caption('PB看价格相对净资产，PS看价格相对营业收入。两者越低通常越便宜，但不代表公司质量好。')
+    progress=st.progress(0,text='准备获取PB及PS历史数据')
+    try:
+        progress.progress(20,text='正在获取估值来源（阶段进度）')
+        series,sources,errors=alternative_history(code)
+        progress.progress(75,text='正在计算历史分位及参考线')
+        results={k:alternative_stats(v) for k,v in series.items()}
+        progress.progress(100,text='替代估值数据处理完成')
+    except Exception as e:
+        progress.empty(); st.warning('替代估值暂不可用：'+str(e)[:150]); return
+    today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
+    available=False
+    for key in ('PB','PS'):
+        if key not in results or results[key][1] is None:
+            st.info(key+' 暂无有效数据'); continue
+        frame,a=results[key]; available=True
+        st.markdown('**'+key+(' 市净率**' if key=='PB' else ' 市销率（TTM）**'))
+        c=st.columns(2); c[0].metric('最近有效估值',f'{a.value:.2f} 倍'); c[1].metric('历史分位',f'{a["rank"]:.1f}%' if pd.notna(a['rank']) else '样本不足')
+        st.caption('数据截至 '+date_label(a.name)+'｜'+sources[key]+'｜分位越低，相对自身历史越便宜。')
+        latest=frame.index[-1]
+        if (today-a.name).days>7 or latest>a.name or (x is not None and x.close.last_valid_index()>a.name): st.warning('估值不是最新有效日期，不能判断现在贵不贵。')
+        elif pd.isna(a['rank']): st.info('此前有效记录不足252个，暂不判断贵不贵。')
+        else: st.write('和自己过去相比：'+('比较便宜' if a['rank']<=20 else '比较贵' if a['rank']>=80 else '处于中间水平')+'。这不是买卖信号。')
+        f=go.Figure(); f.add_scatter(x=frame.index,y=frame.value,name=key,line=dict(color='#a33d50',width=2),connectgaps=False)
+        f.add_scatter(x=frame.index,y=frame['mean'],name='历史均值',line=dict(color='#A66B08',width=3),connectgaps=False)
+        for k in (-2,-1,1,2): f.add_scatter(x=frame.index,y=(frame['mean']+k*frame['std']).where(lambda z:z>0),name=f'均值{k:+d}σ',line=dict(color='#C94A56' if k<0 else '#356BA8',dash='dash'),connectgaps=False)
+        f.update_layout(template='plotly_white',height=380,dragmode='pan',legend=dict(orientation='h',y=1.12)); time_axis(f); f.update_yaxes(fixedrange=True,title_text='倍')
+        st.plotly_chart(f,use_container_width=True,config={'displaylogo':False,'scrollZoom':False},key='alt_'+code+'_'+key)
+    if errors:
+        with st.expander('替代估值来源获取情况'): st.write('；'.join(errors))
+    if not available: st.warning('暂无可用替代估值，不使用模拟数据。')
+    st.caption('PB不适合净资产为负的公司；PS不能反映利润率。尚未核实最新财报，非正PE不等于已确认亏损。')
+
 def show(x,title,years):
     summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')+'｜估值来源：'+x.attrs.get('valuation_source','未知')+'｜国债来源：'+x.attrs.get('bond_source','未知')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
     try: multi_period_panel(x)
     except Exception: st.warning('多周期统计暂不可用，原始图表仍可查看。')
     try: insight_panel(x,title)
     except Exception: st.warning('智能分析暂不可用，原始行情与图表仍可查看。')
+    if 'prior_count' in x and x.attrs.get('stock_code'):
+        code=x.attrs['stock_code']
+        last=x.erp.last_valid_index()
+        if last is None or last<x.close.last_valid_index(): alternative_panel(code,x)
+        elif st.checkbox('查看PB / PS替代估值',key='alt_toggle_'+code): alternative_panel(code,x)
     with st.expander('导出数据'):
         export_buttons(x,'data',True)
 def market_dashboard(x):
@@ -1377,7 +1450,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.8.1')
+st.markdown('### 股债性价比 ✨ V6.8.2')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1719,9 +1792,15 @@ def main():
                 else: st.info('未找到匹配股票，请尝试其他名称或六位代码。')
             adjust=st.selectbox('价格口径',['','qfq','hfq'],format_func=lambda v:{'':'不复权','qfq':'前复权','hfq':'后复权'}[v])
             if code and codes(code)==[code]:
-                x=with_progress(lambda:stock(code,adjust))
-                favorite_button(code,'single_favorite')
-                show(x,code,years)
+                try:
+                    x=with_progress(lambda:stock(code,adjust))
+                except Exception as e:
+                    st.warning('ERP暂不可用：'+str(e)[:180])
+                    favorite_button(code,'single_favorite')
+                    alternative_panel(code)
+                else:
+                    favorite_button(code,'single_favorite')
+                    show(x,code,years)
             elif code: st.warning('请输入六位数字')
         elif mode=='批量导入':
             keyword=st.text_input('🔍 按股票名称或代码筛选',placeholder='例如：银行、证券、6005',key='batch_name_query').strip()

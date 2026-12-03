@@ -172,7 +172,7 @@ def chart(x,title):
     f.update_yaxes(title_text='价格 / 点位',row=1,col=1); f.update_yaxes(title_text='ERP（百分点）',row=2,col=1)
     f.update_layout(template='plotly_white',height=540,hovermode='x unified',legend=dict(orientation='h',y=-.12),margin=dict(l=10,r=10,t=10,b=40))
     f.update_yaxes(fixedrange=True)
-    f.update_xaxes(fixedrange=False, type='date')
+    f.update_xaxes(fixedrange=False, type='date', tickformat='%-m/%-d', tickformatstops=[dict(dtickrange=[None, 'M1'], value='%-m/%-d'), dict(dtickrange=['M1', 'M12'], value='%Y/%-m'), dict(dtickrange=['M12', None], value='%Y')])
     f.update_layout(dragmode='pan',font=dict(size=16),legend=dict(font=dict(size=14)))
     st.caption('左右拖动时间轴；使用 + / − 横向缩放，重置恢复全部时间范围。')
     st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage','toggleSpikelines','hoverClosestCartesian','hoverCompareCartesian']})
@@ -280,7 +280,7 @@ def main():
             if years: r=r.loc[r.index>=x.index.max()-pd.DateOffset(years=years)]
             if len(r)<30: st.warning('样本不足'); return
             st.caption('按标准差五档模拟权益权重20/35/50/65/80%；次日收盘调仓；现金零收益；指数不含股息。')
-            nav=(1+r[['strategy','benchmark']]).cumprod().rename(columns={'strategy':'策略','benchmark':'指数持有'}); f=go.Figure([go.Scatter(x=nav.index,y=nav[c],name=c) for c in nav]); f.update_layout(template='plotly_white',dragmode='pan',font=dict(size=16),height=400); f.update_yaxes(fixedrange=True); st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage']}); st.dataframe(pd.DataFrame({'策略':metrics(r.strategy),'指数持有':metrics(r.benchmark)}).style.format('{:.2%}'))
+            nav=(1+r[['strategy','benchmark']]).cumprod().rename(columns={'strategy':'策略','benchmark':'指数持有'}); f=go.Figure([go.Scatter(x=nav.index,y=nav[c],name=c) for c in nav]); f.update_layout(template='plotly_white',dragmode='pan',font=dict(size=16),height=400); f.update_yaxes(fixedrange=True); f.update_xaxes(type='date', fixedrange=False, tickformat='%-m/%-d', tickformatstops=[dict(dtickrange=[None, 'M1'], value='%-m/%-d'), dict(dtickrange=['M1', 'M12'], value='%Y/%-m'), dict(dtickrange=['M12', None], value='%Y')]); st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage']}); st.dataframe(pd.DataFrame({'策略':metrics(r.strategy),'指数持有':metrics(r.benchmark)}).style.format('{:.2%}'))
             st.download_button('导出回测',r.to_csv().encode('utf-8-sig'),'backtest.csv')
     except Exception as e: st.error('数据获取或计算失败，没有使用模拟行情。'); st.code(str(e))
 main()

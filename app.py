@@ -99,10 +99,131 @@ html, body, [data-testid="stAppViewContainer"] {font-size:18px;}
 [data-testid="stRadio"] label {font-size:18px !important;}
 .block-container {padding-top:2rem; padding-bottom:2rem;}
 </style>""", unsafe_allow_html=True)
-START='20130101' 
+START='20130101'
+
+# Direct public endpoints; server-side requests, no browser script injection.
+import requests
+from datetime import timedelta
+
+@st.cache_resource
+def api_health():
+    return {}, Lock()
+
+def direct_get(label,url,params=None,encoding=None):
+    start=time.monotonic(); health,lock=api_health()
+    try:
+        r=requests.get(url,params=params,headers={'User-Agent':'Mozilla/5.0','Referer': 'https://www.csindex.com.cn/' if 'csindex.com.cn' in url else 'https://finance.qq.com/' if 'gtimg' in url or 'qq.com' in url else 'https://finance.sina.com.cn/' if 'sina' in url else 'https://data.eastmoney.com/'},timeout=(5,15))
+        r.raise_for_status()
+        result=r.content.decode(encoding,errors='replace') if encoding else r.json()
+        with lock: health[label]=('HTTP响应成功',round(time.monotonic()-start,2),pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S'))
+        return result
+    except Exception:
+        with lock: health[label]=('请求失败',round(time.monotonic()-start,2),pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S'))
+        raise
+
+def em_pages(report,columns,datecol,filter_value=None):
+    rows=[]; seen=set()
+    for page in range(1,41):
+        params=dict(reportName=report,columns=columns,pageNumber=page,pageSize=500,sortColumns=datecol,sortTypes=-1)
+        if filter_value: params['filter']=filter_value
+        obj=direct_get(report,'https://datacenter-web.eastmoney.com/api/data/v1/get',params)
+        result=obj.get('result') or {}; data=result.get('data') or []
+        if not data:
+            if page==1: raise ValueError('接口无数据')
+            break
+        signature=str(data[0])+str(data[-1])
+        if signature in seen: raise ValueError('分页重复')
+        seen.add(signature); rows.extend(data)
+        if page>=int(result.get('pages') or 40) or len(data)<500: break
+        if min(str(r.get(datecol,''))[:10] for r in data)<='2013-01-01': break
+    return pd.DataFrame(rows)
+
+def direct_bond():
+    x=clean(em_pages('RPTA_WEB_TREASURYYIELD','SOLAR_DATE,EMM00166466','SOLAR_DATE'),{'SOLAR_DATE':'date','EMM00166466':'bond'})
+    x=x[x.bond.between(-5,20)]; x.attrs['bond_source']='东方财富原始API'
+    if x.empty: raise ValueError('无有效国债')
+    return x
+
+def direct_pe(code):
+    raw=em_pages('RPT_VALUEANALYSIS_DET','SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,PE_TTM,PB_MRQ,CLOSE_PRICE','TRADE_DATE',f'(SECURITY_CODE="{code}")')
+    if not raw.SECURITY_CODE.astype(str).str.zfill(6).eq(code).all(): raise ValueError('股票身份不符')
+    return clean(raw,{'TRADE_DATE':'date','PE_TTM':'pe'})
+
+def direct_index():
+    obj=direct_get('中证原始API','https://www.csindex.com.cn/csindex-home/perf/index-perf',dict(indexCode='000985',startDate=START,endDate=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')))
+    data=obj.get('data') if isinstance(obj,dict) else obj
+    if isinstance(data,dict): data=data.get('data') or data.get('list')
+    x=clean(pd.DataFrame(data),{'tradeDate':'date','peg':'pe'})
+    if not x.pe.gt(0).any(): raise ValueError('无有效PE')
+    return x
+
+def direct_sina(symbol):
+    data=direct_get('新浪日线','https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData',dict(symbol=symbol,scale=240,ma='no',datalen=4000))
+    return clean(pd.DataFrame(data),{'day':'date','close':'close'}).dropna(subset=['close'])
+
+def direct_qq_price(symbol,adjust):
+    if adjust not in ('','qfq','hfq'): raise ValueError('复权参数不支持')
+    end=pd.Timestamp.now(tz='Asia/Shanghai').date(); frames=[]
+    while end>=pd.Timestamp('2013-01-01').date():
+        begin=max(pd.Timestamp('2013-01-01').date(),end-timedelta(days=700))
+        obj=direct_get('腾讯日线','https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get',{'param':f'{symbol},day,{begin},{end},2000,{adjust}'})
+        data=obj['data'][symbol]; rows=data.get(adjust+'day') if adjust else data.get('day')
+        # Never silently substitute unadjusted prices for adjusted prices.
+        if rows: frames.extend([r[:3] for r in rows])
+        elif data.get('day') and adjust: raise ValueError('未返回指定复权口径')
+        end=begin-timedelta(days=1)
+    return clean(pd.DataFrame(frames,columns=['date','open','close']),{'date':'date','close':'close'}).dropna(subset=['close'])
+
+def quote_symbol(c):
+    return ('sh' if c.startswith('6') else 'sz' if c.startswith(('0','3')) else 'bj')+c
+
+def parse_qq_quotes(text):
+    rows=[]
+    for symbol,body in re.findall(r'v_((?:sh|sz|bj)\d{6})="([^"\n]*)"',text):
+        f=body.split('~')
+        if len(f)>39 and f[2]==symbol[2:]: rows.append((f[2],f[1],f[39]))
+    x=pd.DataFrame(rows,columns=['代码','名称','市盈率-动态']); x['市盈率-动态']=pd.to_numeric(x['市盈率-动态'],errors='coerce')
+    return x.drop_duplicates('代码')
+
+def direct_snapshot():
+    names,count=stock_names()
+    if count<4000: raise ValueError('股票名单覆盖不足')
+    pool=list(names); frames=[]; failed=0
+    for i in range(0,len(pool),80):
+        try:
+            raw=direct_get('腾讯批量行情','https://qt.gtimg.cn/q='+','.join(map(quote_symbol,pool[i:i+80])),encoding='gbk')
+            frames.append(parse_qq_quotes(raw))
+        except Exception:
+            failed+=1
+            if failed>=3 and not frames: raise
+    if not frames: raise ValueError('腾讯行情无数据')
+    x=pd.concat(frames).drop_duplicates('代码'); x=x[x['代码'].isin(pool)]
+    if not x['市盈率-动态'].gt(0).any() or len(x)<.9*len(pool): raise ValueError('腾讯行情覆盖不足90%')
+    return x,pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S'),f'腾讯原始API PE-TTM 盘中初筛（返回 {len(x)}/{len(pool)}）'
+
+@st.cache_data(ttl=3600,show_spinner=False)
+def suggest_names(query):
+    raw=direct_get('新浪联想搜索','https://suggest3.sinajs.cn/suggest/type=11,12&key='+requests.utils.quote(query,safe=''),encoding='gbk')
+    match=re.search(r'="([^"]*)"',raw); out={}
+    if match:
+        for row in match[1].split(';'):
+            f=row.split(',')
+            if len(f)>=4 and f[1]=='11' and re.fullmatch(r'\d{6}',f[2]): out[f[2]]=f[0]
+    return out
+
+def data_health_page():
+    st.subheader('数据源运行状态')
+    st.caption('仅显示本进程最近一次原始API HTTP请求；响应成功不代表数据字段或覆盖率已通过核验。')
+    health,lock=api_health()
+    with lock: rows=[(k,*v) for k,v in health.items()]
+    if rows: st.dataframe(pd.DataFrame(rows,columns=['接口','请求状态','耗时（秒）','北京时间']),hide_index=True)
+    else: st.info('尚无请求记录，请先查询大盘或个股。')
+
 @st.cache_data(ttl=3600,show_spinner=False)
 def bond():
     errors=[]
+    try: return direct_bond()
+    except Exception as e: errors.append(str(e)[:100])
     for label,names,kwargs,mapping in [
         ('东方财富',['bond_zh_us_yield_em','bond_zh_us_rate'],{'start_date':START},{'日期':'date','中国国债收益率10年':'bond'}),
         ('新浪国债',['bond_gb_zh_sina'],{'symbol':'中国10年期国债'},{'date':'date','close':'bond'})]:
@@ -121,13 +242,22 @@ def index_data(code):
 @st.cache_data(ttl=900,show_spinner=False)
 def market():
 
-    price=clean(ak.index_zh_daily_sina(symbol='sh000001'),{'date':'date','close':'close'})
+    try:
+        price=direct_sina('sh000001'); price_source='新浪原始API'
+        if price.empty: raise ValueError('无日线')
+    except Exception:
+        try:
+            price=direct_qq_price('sh000001',''); price_source='腾讯原始API'
+            if price.empty: raise ValueError('无日线')
+        except Exception:
+            price=clean(ak.index_zh_daily_sina(symbol='sh000001'),{'date':'date','close':'close'}); price_source='AKShare新浪'
 
-    pe=clean(index_data('000985'),{'日期':'date','滚动市盈率':'pe'})
+    try: pe=direct_index(); valuation_source='中证原始API'
+    except Exception: pe=clean(index_data('000985'),{'日期':'date','滚动市盈率':'pe'}); valuation_source='AKShare中证'
 
     b=bond()
 
-    return finish(combine(price,pe,b))
+    x=finish(combine(price,pe,b)); x.attrs.update(price_source=price_source,valuation_source=valuation_source); return x
 def finish(x,individual=False):
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
     x=x.loc[(x.index<today)&(x.index>=pd.Timestamp('2013-01-01'))]
@@ -153,6 +283,11 @@ def stock_price(code,adjust=""):
     symbol=('sh' if code.startswith('6') else 'sz' if code.startswith(('0','3')) else 'bj')+code
     end=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')
     errors=[]
+    try:
+        p=direct_qq_price(symbol,adjust) if adjust else direct_sina(symbol)
+        if p.empty or not p.close.gt(0).all(): raise ValueError("无有效价格")
+        return p,"腾讯原始API" if adjust else "新浪原始API"
+    except Exception as e: errors.append(str(e)[:100])
     sources = [
         ('东方财富',['stock_zh_a_hist_em','stock_zh_a_hist'],dict(symbol=code,period='daily',start_date=START,end_date=end,adjust=adjust),{'日期':'date','收盘':'close'}),
         ('新浪',['stock_zh_a_hist_sina','stock_zh_a_daily_sina','stock_zh_a_daily'],dict(symbol=symbol,start_date=START,end_date=end,adjust=adjust),{'date':'date','close':'close'}),
@@ -172,6 +307,7 @@ def stock_price(code,adjust=""):
 
 @st.cache_data(ttl=3600,show_spinner=False)
 def valuation(code,label,day):
+    if label=='东方财富原始API': return direct_pe(code)
     if label=='百度股市通':
         return clean(call_api(['stock_zh_valuation_baidu'],symbol=code,indicator='市盈率(TTM)',period='全部'),{'date':'date','value':'pe'})
     if label=='乐咕乐股':
@@ -187,7 +323,7 @@ def stock(code,adjust="",_shared_bond=None):
         candidates=[]
         errors=[]
         day=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y-%m-%d')
-        for label in ['百度股市通','东方财富估值','乐咕乐股']:
+        for label in ['东方财富原始API','百度股市通','东方财富估值','乐咕乐股']:
             try:
                 pe=valuation(code,label,day)
                 trial=finish(combine(p,pe,bond() if _shared_bond is None else _shared_bond),individual=True)
@@ -243,7 +379,7 @@ def summary(x):
     elif a.get('prior_count',252)<252: st.warning('短历史参考：不足252个此前样本，不提供正式机会或风险信号')
     else: st.info('机会观察区' if a.z>=1 else '风险观察区' if a.z<=-1 else '正常估值区')
 def show(x,title,years):
-    summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
+    summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')+'｜估值来源：'+x.attrs.get('valuation_source','未知')+'｜国债来源：'+x.attrs.get('bond_source','未知')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
     with st.expander('导出数据'):
         st.download_button('下载 CSV',x.to_csv().encode('utf-8-sig'),'data.csv')
 def market_dashboard(x):
@@ -599,6 +735,8 @@ def research_page(years):
         else:
             query=st.text_input('搜索股票名称或六位代码',key='bt_search').strip()
             if not query: return
+            try: names={**names,**suggest_names(query)}
+            except Exception: pass
             q=''.join(query.split()).casefold()
             matches=[c for c,n in names.items() if q in c or q in ''.join(n.split()).casefold()]
             if re.fullmatch(r'\d{6}',query):
@@ -723,6 +861,8 @@ def research_page(years):
 @st.cache_data(ttl=900,show_spinner=False)
 def market_snapshot():
     errors=[]
+    try: return direct_snapshot()
+    except Exception as e: errors.append(str(e)[:100])
     for label,apis in [('东方财富',['stock_zh_a_spot_em']),('腾讯',['stock_zh_a_spot_tx']),('新浪',['stock_zh_a_spot_sina','stock_zh_a_spot'])]:
         try:
             raw=call_api(apis)
@@ -817,7 +957,7 @@ def screen_page(years):
     code=st.selectbox('选择股票查看走势',result['代码'].tolist(),format_func=lambda c:f'{names[c]} ({c})',key='screen_detail')
     favorite_button(code,'screen_favorite'); show(histories[code],names[code],years)
 
-mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测','全市场选股','估值预警'],horizontal=True,label_visibility='collapsed')
+mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测','全市场选股','估值预警','数据源状态'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
 if st.button('立即刷新'):
     st.cache_data.clear()
@@ -836,7 +976,15 @@ def main():
             st.markdown('#### 上证指数与ERP历史走势')
             show(x,'上证指数',years)
         elif mode=='个股':
-            code=st.text_input('输入六位股票代码',max_chars=6)
+            query=st.text_input('输入股票名称或六位代码').strip()
+            code=query if re.fullmatch(r'\d{6}',query) else ''
+            if query and not code:
+                names,_=stock_names()
+                try: names={**names,**suggest_names(query)}
+                except Exception: pass
+                matches=[c for c,n in names.items() if query in n or query in c][:50]
+                if matches: code=st.selectbox('选择股票',matches,format_func=lambda c:f'{names[c]} ({c})')
+                else: st.info('未找到股票，请尝试六位代码。')
             adjust=st.selectbox('价格口径',['','qfq','hfq'],format_func=lambda v:{'':'不复权','qfq':'前复权','hfq':'后复权'}[v])
             if code and codes(code)==[code]:
                 x=with_progress(lambda:stock(code,adjust))
@@ -905,6 +1053,8 @@ def main():
                     favorite_button(code,'batch_favorite')
                     show(histories[code],names.get(code,code),years)
 
+        elif mode=='数据源状态':
+            data_health_page()
         elif mode=='估值预警':
             alert_page(years)
         elif mode=='全市场选股':
@@ -917,4 +1067,4 @@ def main():
             research_page(years)
     except Exception as e: st.error('数据获取或计算失败，没有使用模拟行情。'); st.code(str(e))
 main()
-st.caption('来源：AKShare 转接中证指数、新浪、腾讯、东方财富、百度股市通、乐咕乐股及国债收益率。页面开启时每15分钟尝试刷新。滚动参考线仅使用此前10年数据，大盘至少252个有效样本；个股120至251个此前样本仅供参考，252个起才显示正式观察区。')
+st.caption('来源：原始API直连及AKShare备用：中证指数、新浪、腾讯、东方财富、百度股市通、乐咕乐股及国债收益率。页面开启时每15分钟尝试刷新。滚动参考线仅使用此前10年数据，大盘至少252个有效样本；个股120至251个此前样本仅供参考，252个起才显示正式观察区。')

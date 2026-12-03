@@ -171,7 +171,7 @@ def show(x,title,years):
     summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
     with st.expander('导出数据'):
         st.download_button('下载 CSV',x.to_csv().encode('utf-8-sig'),'data.csv')
-st.markdown('### 股债性价比 V5.3')
+st.markdown('### 股债性价比 V5.4')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 mode=st.radio('功能',['大盘','个股','批量导入','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
@@ -197,30 +197,52 @@ def main():
             if st.button('开始查询') and pool:
                 shared=bond()
                 rows=[]
+                histories={}
+                started=time.monotonic()
                 progress=st.progress(0,text='开始查询')
                 output=st.empty()
                 def fetch_one(code):
                     try:
                         x=stock(code,_shared_bond=shared)
                         a=x.dropna(subset=['erp']).iloc[-1]
-                        return {'代码':code,'日期':str(a.name.date()),'ERP':a.erp,'历史分位':a['rank'],'状态':'历史数据'}
+                        return {'代码':code,'日期':str(a.name.date()),'ERP':a.erp,'历史分位':a['rank'],'状态':'历史数据'},x
                     except Exception as e:
-                        return {'代码':code,'状态':str(e)[:150]}
+                        return {'代码':code,'状态':str(e)[:150]},None
                 with ThreadPoolExecutor(max_workers=3) as executor:
                     futures={executor.submit(fetch_one,c):c for c in pool}
                     for future in as_completed(futures):
-                        rows.append(future.result())
+                        row,history=future.result()
+                        rows.append(row)
+                        if history is not None: histories[row['代码']]=history
                         progress.progress(len(rows)/len(pool),text=f'已完成 {len(rows)}/{len(pool)}：{futures[future]}')
                         output.dataframe(pd.DataFrame(rows))
                 output.empty()
-                st.session_state['batch_result']=(pool,pd.DataFrame(rows))
+                st.session_state['batch_result']=(pool,pd.DataFrame(rows),histories,time.monotonic()-started)
             saved=st.session_state.get('batch_result')
             if saved is not None and saved[0]==pool:
                 table=saved[1]
                 order=st.selectbox('排序',['原完成顺序','ERP','历史分位'])
                 if order in table.columns: table=table.sort_values(order,ascending=False,na_position='last')
-                st.dataframe(table)
+                names={'600519':'贵州茅台','601398':'工商银行','300750':'宁德时代','002594':'比亚迪','688981':'中芯国际','601318':'中国平安'}
+                table=table.reset_index(drop=True).copy()
+                table.insert(0,'名称',table['代码'].map(names).fillna(''))
+                histories=saved[2]
+                st.caption(f'成功 {len(histories)}/{len(pool)} 只｜耗时 {saved[3]:.1f} 秒｜点击表格行查看走势图')
+                display=table.copy()
+                for col in ['ERP','历史分位']:
+                    if col in display: display[col]=display[col].map(lambda v:f'{v:.2f}%' if pd.notna(v) else '—')
+                event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='batch_table_'+order+'_'+','.join(pool))
                 st.download_button('导出结果',table.to_csv(index=False).encode('utf-8-sig'),'pool.csv')
+                if histories:
+                    options=[c for c in table['代码'] if c in histories]
+                    selected=event.selection.rows
+                    chosen=table.iloc[selected[0]]['代码'] if selected and selected[0]<len(table) else None
+                    if chosen not in histories: chosen=None
+                    fallback=st.selectbox('或选择股票查看图表',options,format_func=lambda c:f'{names.get(c,c)} {c}' if c in names else c,key='batch_detail_'+','.join(pool))
+                    code=chosen or fallback
+                    st.markdown('#### '+names.get(code,code)+' · '+code if code in names else '#### '+code)
+                    show(histories[code],names.get(code,code),years)
+
         else:
             cost=st.number_input('单边成本（%）',0.,2.,.1)/100; x=market(); r=band_backtest(x,cost)
             if years: r=r.loc[r.index>=x.index.max()-pd.DateOffset(years=years)]

@@ -131,7 +131,7 @@ def combine(price,pe,bond,pb=None):
     if pb is not None: x=x.join(pb.set_index('date'),how='left')
     x.attrs['bond_source']=bond.attrs.get('bond_source','未知')
     x.attrs['bond_storage_status']=bond.attrs.get('storage_status','')
-    x['pe']=x.pe.where(np.isfinite(x.pe)&(x.pe>0)); x['bond']=x.bond.where(x.bond.between(-5,20)); x['erp']=100/x.pe-x.bond
+    x['pe_raw']=x.pe; x['pe']=x.pe.where(np.isfinite(x.pe)&(x.pe>0)); x['bond']=x.bond.where(x.bond.between(-5,20)); x['erp']=100/x.pe-x.bond
     for n in [20,60,120,250]: x[f'MA{n}']=x.close.rolling(n).mean()
     return x
 
@@ -191,6 +191,7 @@ html, body, [data-testid="stAppViewContainer"] {font-size:18px;}
 .st-key-jelly_expanded button[kind="secondary"] {background:white!important; color:#333!important;}
 .st-key-jelly_expanded button[kind="secondary"] p {color:#333!important;}
 .st-key-jelly_primary button:active {background:#E05260!important; color:white!important;}
+[data-testid="stProgress"] [role="progressbar"] > div {background-color:#E05260!important;}
 </style>""", unsafe_allow_html=True)
 START='20130101'
 
@@ -378,7 +379,7 @@ def snapshot(key,fetch,ttl=900,column='erp'):
         if valid.empty: raise ValueError('无有效数据')
         last=pd.Timestamp(valid.index.max() if column=='erp' else x.loc[valid.index,'date'].max()).strftime('%Y-%m-%d')
         n=len(valid)
-        if old and (last<old[3] or n<old[4]):
+        if old and (last<old[3] or (last==old[3] and n<old[4])):
             return cached('在线数据覆盖退化，使用历史快照')
         x.attrs['storage_status']='在线更新'
         if not db_write(key,x,last,n): x.attrs['storage_status']='在线更新（数据库写入失败）'
@@ -560,6 +561,7 @@ def stock_online(code,adjust="",_shared_bond=None):
         report_stage(85, "选择最新有效估值来源")
         x,label=max(candidates,key=lambda t:(t[0].erp.last_valid_index(),t[0].erp.count()))
         x.attrs['valuation_source']=label
+        x.attrs['valuation_attempts']='；'.join(f'{name}: ERP截至 {date_label(t.erp.last_valid_index())}' for t,name in candidates)+('；失败：'+'；'.join(errors) if errors else '')
         x.attrs['adjust']=adjust or '不复权'
     except Exception as e:
         raise RuntimeError('股价已获取（'+source+'），但估值或国债数据失败：'+str(e)) from e
@@ -573,7 +575,7 @@ def market():
     return snapshot('market:000985',market_online)
 
 def stock(code,adjust="",_shared_bond=None):
-    return snapshot('stock:'+code+':'+(adjust or 'raw'),lambda:stock_online(code,adjust,_shared_bond))
+    return snapshot('stock:v681:'+code+':'+(adjust or 'raw'),lambda:stock_online(code,adjust,_shared_bond))
 
 def date_label(value):
     d=pd.Timestamp(value)
@@ -591,6 +593,10 @@ def time_axis(fig, bottom_axis=None):
         bgcolor='#F5E9EB', bordercolor='#E05260', borderwidth=1))
 
 def chart(x,title):
+    x=x.copy()
+    x.loc[x.erp.isna(),['mean','std','z']]=np.nan
+    if x.erp.isna().any(): st.caption('ERP空白处表示缺少有效估值，不代表ERP不变。参考线仅在有ERP的日期显示。')
+    if x.erp.notna().sum()==0: st.warning('当前显示区间没有有效ERP，请扩大时间范围。')
     f=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[.59,.41],vertical_spacing=.06)
     red='#a33d50'; blue='#739acb'
     f.add_trace(go.Scatter(x=x.index,y=x.close,name=title,line=dict(color=red,width=1.5)),row=1,col=1)
@@ -618,7 +624,14 @@ def chart(x,title):
 def summary(x):
     storage_note(x)
     if '历史快照' in x.attrs.get('bond_storage_status',''): st.warning('国债使用历史快照，请核对共同数据日。')
-    a=x.dropna(subset=['erp']).iloc[-1]; c=st.columns(3)
+    latest=x.close.dropna(); a=x.dropna(subset=['erp']).iloc[-1]; c=st.columns(4)
+    c[3].metric('最新可用收盘价',f'{latest.iloc[-1]:,.2f}')
+    st.caption('股价截至 '+date_label(latest.index[-1])+'；ERP截至 '+date_label(a.name))
+    if latest.index[-1]>a.name:
+        tail=x.loc[x.index>a.name]; raw=tail.get('pe_raw',tail.pe)
+        st.warning(f'近期ERP缺失：{int(raw.isna().sum())}个价格日缺PE，{int(raw.le(0).sum())}日PE非正，{int(tail.bond.isna().sum())}日缺国债数据（可能重叠）。不能据此判断当前贵不贵。')
+    if x.attrs.get('valuation_attempts'):
+        with st.expander('估值来源获取情况'): st.write(x.attrs['valuation_attempts'])
     c[0].metric('ERP对应日价格',f'{a.close:,.2f}'); c[1].metric('ERP',f'{a.erp:.2f}%'); c[2].metric('历史分位',f'{a["rank"]:.1f}%' if pd.notna(a['rank']) else '样本不足')
     st.caption(f"共同数据日：{date_label(a.name)}（股价、PE和国债都有数据的日期，不一定是最新股价）｜有效样本 {x.erp.count()}｜不含当日数据")
     if 'prior_count' in x:
@@ -1289,23 +1302,31 @@ def compare_page(years):
     names,_=stock_names()
     labels={c:f'{names.get(c,c)} ({c})' for c in histories}
     common=pd.concat([x.erp.rename(c) for c,x in histories.items()],axis=1).dropna()
-    if common.empty: st.warning('没有共同有效ERP日期，无法进行同日排名'); return
-    end=common.index.max()
+    rows=[]
+    for c,x in histories.items():
+        a=x.dropna(subset=['erp']).iloc[-1]
+        rows.append({'股票':labels[c],'ERP日期':date_label(a.name),'ERP (%)':a.erp,'历史分位 (%)':a['rank'] if a.get('prior_count',0)>=252 else np.nan,'最新价格日期':date_label(x.close.last_valid_index())})
+    st.caption('各股票最近有效ERP（日期可能不同，不作排名）')
+    st.dataframe(pd.DataFrame(rows),hide_index=True)
+    if common.empty: st.warning('没有共同有效ERP日期，仅展示独立结果和走势，不进行同日排名。')
+    bounds=common.index if not common.empty else pd.concat([x.erp.dropna() for x in histories.values()]).index
+    end=bounds.max()
     period=st.selectbox('对比周期',['近1年','近3年','近5年','近10年','全部','自定义'],index=1,key='compare_period')
     n={'近1年':1,'近3年':3,'近5年':5,'近10年':10}.get(period)
-    start=max(common.index.min(),end-pd.DateOffset(years=n)) if n else common.index.min()
+    start=max(bounds.min(),end-pd.DateOffset(years=n)) if n else bounds.min()
     if period=='自定义':
-        dates=st.date_input('对比日期范围',value=(start.date(),end.date()),min_value=common.index.min().date(),max_value=end.date(),format='YYYY/MM/DD',key='compare_dates')
+        dates=st.date_input('对比日期范围',value=(start.date(),end.date()),min_value=bounds.min().date(),max_value=end.date(),format='YYYY/MM/DD',key='compare_dates')
         if len(dates)!=2: return
         start,chart_end=map(pd.Timestamp,dates)
     else: chart_end=end
-    rows=[]
-    for c,x in histories.items():
-        a=x.loc[end]; rows.append({'股票':labels[c],'ERP (%)':a.erp,'历史分位 (%)':a['rank'] if a.get('prior_count',0)>=252 else np.nan,'此前样本':a.get('prior_count',0)})
-    table=pd.DataFrame(rows)
-    order=st.selectbox('排名依据',['ERP (%)','历史分位 (%)'],key='compare_order')
-    st.caption('共同估值日期：'+date_label(end)+'；不足252个此前样本不参与正式分位排名。')
-    st.dataframe(table.sort_values(order,ascending=False,na_position='last'),hide_index=True,column_config={'ERP (%)':st.column_config.NumberColumn(format='%.2f'),'历史分位 (%)':st.column_config.NumberColumn(format='%.2f')})
+    if not common.empty:
+        rows=[]
+        for c,x in histories.items():
+            a=x.loc[end]; rows.append({'股票':labels[c],'ERP (%)':a.erp,'历史分位 (%)':a['rank'] if a.get('prior_count',0)>=252 else np.nan,'此前样本':a.get('prior_count',0)})
+        table=pd.DataFrame(rows)
+        order=st.selectbox('排名依据',['ERP (%)','历史分位 (%)'],key='compare_order')
+        st.caption('共同估值日期：'+date_label(end)+'；不足252个此前样本不参与正式分位排名。')
+        st.dataframe(table.sort_values(order,ascending=False,na_position='last'),hide_index=True,column_config={'ERP (%)':st.column_config.NumberColumn(format='%.2f'),'历史分位 (%)':st.column_config.NumberColumn(format='%.2f')})
     metric=st.radio('对比指标',['ERP走势','历史分位走势','股价相对涨跌幅'],horizontal=True,key='compare_metric')
     f=go.Figure(); series={}
     if metric=='股价相对涨跌幅':
@@ -1356,7 +1377,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.8.0')
+st.markdown('### 股债性价比 ✨ V6.8.1')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1449,7 +1470,12 @@ def research_page(years):
         coverage=x.erp.notna().mean()*100 if len(x) else 0
         st.caption(f'全历史ERP覆盖率：{coverage:.2f}%（按价格记录）；正式有效信号候选日：{int(mask.sum())}；有效分位日：{int(valid.sum())}。')
         if coverage<90: st.warning('估值历史存在缺口，可能影响样本代表性。')
-    results={h:event_samples(x,mask,h,cost,independent) for h in (20,60,120,250)}
+    st.caption('有效ERP历史：'+date_label(x.erp.first_valid_index())+' 至 '+date_label(x.erp.last_valid_index()))
+    if not valid.any(): st.info('历史样本不足，无法形成回测信号。'); return
+    btbar=st.progress(0,text='开始历史回测'); results={}
+    for i,h in enumerate((20,60,120,250),1):
+        results[h]=event_samples(x,mask,h,cost,independent)
+        btbar.progress(i/4,text=f'回测完成 {i}/4：{h}个交易日')
     table=pd.DataFrame([{'持有交易日':h,**event_stats(r)} for h,r in results.items()])
     fmt={c:'{:.2%}' for c in ['平均收益率','中位收益率','胜率','最差持有期回撤']}
     st.subheader('过去买入后的表现')

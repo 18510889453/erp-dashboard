@@ -529,8 +529,33 @@ def event_stats(r):
 def research_page(years):
     st.subheader('ERP历史回测')
     target=st.radio('回测对象',['大盘','个股'],horizontal=True,key='bt_target')
-    code=st.text_input('股票代码',max_chars=6,key='bt_code') if target=='个股' else ''
-    if target=='个股' and not re.fullmatch(r'\d{6}',code): return
+    code=''
+    if target=='个股':
+        source=st.radio('股票选择方式',['从我的自选选择','搜索股票'],horizontal=True,key='bt_source')
+        names,count=stock_names()
+        label=lambda c: f'{names.get(c,c)} ({c})' if c in names else c
+        if source=='从我的自选选择':
+            pool=favorites()
+            if not pool:
+                st.info('暂无自选股票，请切换到搜索股票，选择后即可收藏。')
+                return
+            code=st.selectbox('选择自选股票',pool,format_func=label,key='bt_watch_pick')
+        else:
+            query=st.text_input('搜索股票名称或六位代码',key='bt_search').strip()
+            if not query: return
+            q=''.join(query.split()).casefold()
+            matches=[c for c,n in names.items() if q in c or q in ''.join(n.split()).casefold()]
+            if re.fullmatch(r'\d{6}',query):
+                matches=[query]+[c for c in matches if c!=query]
+            if not matches:
+                st.info('未找到股票，可尝试输入完整六位代码。')
+                return
+            if len(matches)>50: st.caption('仅显示前50项，请缩小搜索范围。')
+            code=st.selectbox('搜索结果',matches[:50],format_func=label,key='bt_search_pick')
+            if code not in names: st.caption('名称库未收录该代码，请确认代码有效。')
+        st.caption('当前回测股票：'+label(code))
+        favorite_button(code,'bt_favorite_'+code)
+
     condition=st.selectbox('信号条件',['历史分位达到上限','历史分位低于下限','ERP ≥ 均值+1σ','ERP ≥ 均值+2σ','ERP ≤ 均值-1σ','ERP ≤ 均值-2σ'])
     threshold=st.slider('历史分位阈值（%）',0,100,90 if condition=='历史分位达到上限' else 20,key='bt_threshold_'+condition) if condition.startswith('历史') else None
     cost=st.number_input('单边交易成本（%）',0.,2.,.1,key='bt_cost')/100

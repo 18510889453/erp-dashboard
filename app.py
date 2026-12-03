@@ -664,8 +664,8 @@ def summary(x):
     quality_note(x)
     if '历史快照' in x.attrs.get('bond_storage_status',''): st.warning('国债使用历史快照，请核对共同数据日。')
     a=x.dropna(subset=['erp']).iloc[-1]; c=st.columns(3)
-    c[0].metric('共同数据日价格',f'{a.close:,.2f}'); c[1].metric('ERP',f'{a.erp:.2f}%'); c[2].metric('历史分位',f'{a["rank"]:.1f}%' if pd.notna(a['rank']) else '样本不足')
-    st.caption(f"共同数据日：{date_label(a.name)}｜有效样本 {x.erp.count()}｜不含当日数据")
+    c[0].metric('ERP对应日价格',f'{a.close:,.2f}'); c[1].metric('ERP',f'{a.erp:.2f}%'); c[2].metric('历史分位',f'{a["rank"]:.1f}%' if pd.notna(a['rank']) else '样本不足')
+    st.caption(f"共同数据日：{date_label(a.name)}（股价、PE和国债都有数据的日期，不一定是最新股价）｜有效样本 {x.erp.count()}｜不含当日数据")
     if 'prior_count' in x:
         st.caption(f'此前有效样本：{int(a.prior_count)} / 252；估值覆盖：{date_label(x.erp.first_valid_index())} 至 {date_label(a.name)}；估值来源：{x.attrs.get("valuation_source","未知")}；价格口径：{x.attrs.get("adjust","未知")}')
     age=(pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-a.name).days
@@ -706,18 +706,38 @@ def valuation_insight(x):
     return dict(blocked=False,view=view,advice=advice,trend=trend,ret=ret,change=change,stats=stats,bucket=f'{lo}–{hi}%',state=state,date=a.name,rank=rank_value,z=z,erp=float(a.erp))
 
 def insight_panel(x,title):
-    st.markdown('#### 🧠 智能估值分析')
+    st.markdown('#### 🧠 智能估值分析（大白话版）')
     d=valuation_insight(x)
     if d['blocked']:
-        st.warning(d['reason']); return
-    st.write(f"**{d['view']}**｜ERP {d['erp']:.2f}% · 历史分位 {d['rank']:.1f}% · {d['z']:+.2f}σ")
-    st.caption('分析截至 '+date_label(d['date'])+'｜'+d['state'])
-    if d['state']=='部分验证': st.caption('部分数据未独立交叉验证，以下仅为条件性解读。')
-    if d['ret']: st.write('📈 价格变化：'+'；'.join(f'近{n}期 {r:+.2%}' for n,r in d['ret'].items())+'。'+d['trend']+'，不代表未来走势。')
+        st.warning('现在还不能判断贵不贵：数据可能过期、不完整或历史记录太少。')
+        st.caption(d['reason']); return
+    a=x.dropna(subset=['erp']).iloc[-1]
+    r=d['rank']; z=d['z']
+    view='比过去大部分时候便宜' if z>=1 and r>=80 else '比过去大部分时候贵' if z<=-1 and r<=20 else '暂时没有明显的偏贵或偏便宜信号'
+    st.write('**💰 现在贵不贵？** '+view+'（只和自身历史比较）。')
+    st.write(f'**📊 和过去比怎么样？** ERP超过或等于过去约 {r:.1f}% 的有效记录。这个数字不是上涨概率。')
+    st.write('**📈 最近价格怎么走？** '+('近60个价格记录累计'+('上涨' if d['ret'][60]>0 else '下跌' if d['ret'][60]<0 else '持平')+f' {abs(d["ret"][60]):.1%}。' if 60 in d['ret'] else '记录不足，暂时无法判断。'))
     if d['change'] is not None:
-        e,b,day=d['change']; st.write(f'🔍 较上一有效日（{date_label(day)}），ERP变化 {e+b:+.2f} 个百分点，其中盈利收益率贡献 {e:+.2f}，国债收益率贡献 {b:+.2f}。')
-    st.write('💡 **观察建议：** '+d['advice'])
-    st.caption('未验证财报披露时点、盈利质量及完整交易日历；低估不等于见底。价格收益不等于含股息总收益。大盘估值与价格采用不同指数口径。')
+        e,b,day=d['change']; delta=e+b
+        st.write('**🔄 最近估值变化？** '+('相对国债更有吸引力' if delta>1e-8 else '相对国债吸引力下降' if delta< -1e-8 else '基本没变')+f'（相比 {date_label(day)}）。')
+    st.write('**🎯 不同估值对应多少钱？**')
+    if 'prior_count' in x and x.attrs.get('adjust')=='不复权' and np.isfinite(a.close) and a.close>0 and np.isfinite(a.pe) and a.pe>0 and np.isfinite(a['mean']) and np.isfinite(a['std']) and a['std']>0:
+        eps=a.close/a.pe
+        rows=[]
+        for label,k in [('明显偏便宜',2),('偏便宜',1),('历史平均水平',0),('偏贵',-1),('明显偏贵',-2)]:
+            target=a['mean']+k*a['std']; denom=target+a.bond
+            rows.append({'估值水平':label,'参考价格':f'{eps*100/denom:.2f} 元' if np.isfinite(denom) and denom>0 else '无法计算'})
+        st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
+        st.caption('假设每股盈利和国债利率不变；按共同数据日的不复权价格与PE推算。不是目标价、支撑位或买卖点。')
+    else: st.caption('仅在个股不复权价格及有效估值数据齐全时计算；大盘不反推点位。')
+    st.write('**⚠️ 需要注意什么？** '+('ERP为负，股票盈利收益率低于国债收益率；即使比过去便宜，也不代表绝对便宜。' if d['erp']<0 else '比过去便宜也可能继续跌；比过去贵也可能继续涨。')+' 还要看公司盈利、现金流和负债，本软件暂未核实这些基本面。')
+    st.caption('分析截至 '+date_label(d['date'])+'｜'+d['state'])
+    if d['state']=='部分验证': st.caption('部分数据尚未由其他来源独立确认。')
+    with st.expander('🔎 专业指标与计算细节'):
+        st.write(f"ERP {d['erp']:.2f}% · 历史分位 {r:.1f}% · {z:+.2f}σ")
+        if d['change'] is not None:
+            st.write(f'ERP变化 {e+b:+.2f} 个百分点；盈利收益率贡献 {e:+.2f}，国债收益率贡献 {b:+.2f}。')
+        st.caption('未验证财报披露时点、盈利质量及完整交易日历；价格收益不等于含股息总收益。大盘估值与价格采用不同指数口径。')
     with st.expander('📚 历史相似估值表现（研究参考）'):
         st.caption('历史分位区间 '+d['bucket']+'；仅此前已结束样本，次期收盘入场，不重叠，单边成本0.1%。周期按有效价格记录计。')
         rows=[]
@@ -1385,7 +1405,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.7.8')
+st.markdown('### 股债性价比 ✨ V6.7.9')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)

@@ -1109,7 +1109,92 @@ def alert_page(years):
     code=st.selectbox('查看股票走势',pool,format_func=lambda c:f'{names.get(c,c)} ({c})',key='alert_detail')
     if code in saved[3]: show(saved[3][code],names.get(code,code),years)
 
+def external_candidates(raw,names):
+    import unicodedata
+    raw=unicodedata.normalize('NFKC',raw)
+    found={c for c in re.findall(r'(?<!\d)\d{6}(?!\d)',raw) if c in names}
+    unknown=set(re.findall(r'(?<!\d)\d{6}(?!\d)',raw))-found
+    reverse={}
+    for c,n in names.items():
+        n=str(n).strip()
+        if len(n)>=2: reverse.setdefault(n,[]).append(c)
+    for line in raw.splitlines():
+        for token in re.split(r'[,，;；\t|\s]+',line.strip()):
+            if token in reverse and len(reverse[token])==1: found.add(reverse[token][0])
+    return sorted(found),sorted(unknown)
+
+def external_file_text(file):
+    from io import BytesIO
+    raw=file.getvalue()
+    if len(raw)>5_000_000: raise ValueError('单个文件不得超过5MB')
+    if file.name.lower().endswith('.xlsx'):
+        sheets=pd.read_excel(BytesIO(raw),sheet_name=None,header=None,dtype=str,nrows=5000)
+        return '\n'.join('\n'.join('\t'.join(str(v) for v in row) for row in df.fillna('').itertuples(index=False,name=None)) for df in sheets.values())
+    for enc in ('utf-8-sig','gb18030','utf-16'):
+        try: return raw.decode(enc)
+        except UnicodeError: pass
+    raise ValueError('无法识别文件编码')
+
+def external_ocr(file):
+    import shutil,subprocess
+    from PIL import Image
+    from io import BytesIO
+    if not shutil.which('tesseract'): raise ValueError('服务器未安装OCR组件，请用iPhone实况文本复制截图文字，再粘贴导入。')
+    raw=file.getvalue()
+    if len(raw)>8_000_000: raise ValueError('截图不得超过8MB')
+    with Image.open(BytesIO(raw)) as im:
+        if im.width*im.height>20_000_000: raise ValueError('截图尺寸过大')
+        im=im.convert('RGB'); im.thumbnail((2400,4000)); buf=BytesIO(); im.save(buf,format='PNG')
+    langs=subprocess.run(['tesseract','--list-langs'],capture_output=True,text=True,timeout=10).stdout.splitlines()
+    lang='chi_sim+eng' if 'chi_sim' in langs else 'eng'
+    result=subprocess.run(['tesseract','stdin','stdout','-l',lang,'--psm','6'],input=buf.getvalue(),capture_output=True,timeout=45)
+    if result.returncode: raise ValueError('截图识别失败，请尝试文本导入')
+    return result.stdout.decode('utf-8')
+
+def external_import_page():
+    with st.expander('📥 外部自选导入'):
+        source=st.selectbox('来源',['好人好股','同花顺','其他'],key='ext_source')
+        method=st.radio('导入方式',['截图导入','文件导入','文本导入'],horizontal=True,key='ext_method')
+        st.caption('仅导入名单，不查询行情；不连接第三方账号。原收藏及分组保留。')
+        raw=''; uploads=[]
+        if method=='截图导入':
+            uploads=st.file_uploader('上传自选股截图（最多5张）',type=['png','jpg','jpeg'],accept_multiple_files=True,key='ext_images')
+            st.caption('服务器需安装OCR组件；也可用iPhone实况文本复制股票代码到文本导入。')
+        elif method=='文件导入':
+            uploads=st.file_uploader('上传 CSV、TXT、XLSX（最多5个）',type=['csv','txt','xlsx'],accept_multiple_files=True,key='ext_files')
+        else: raw=st.text_area('粘贴股票名称或六位代码（建议每行一只）',key='ext_text')
+        if st.button('识别并预览',key='ext_preview'):
+            st.session_state.pop('ext_result',None)
+            try:
+                if len(uploads)>5: raise ValueError('每次最多5个文件')
+                if uploads:
+                    with st.spinner('正在读取名单…'):
+                        raw='\n'.join((external_ocr(f) if method=='截图导入' else external_file_text(f)) for f in uploads)
+                names,_=stock_names()
+                if not names: raise ValueError('股票名称库暂不可用，请稍后重试')
+                found,unknown=external_candidates(raw,names)
+                st.session_state['ext_result']=(source,method,raw,found,unknown,{c:names[c] for c in found})
+                st.session_state.pop('ext_selected',None)
+            except Exception as e: st.warning(str(e))
+        result=st.session_state.get('ext_result')
+        if result and result[:2]==(source,method):
+            _,_,raw,found,unknown,names=result
+            if method=='截图导入': st.text_area('识别原文（供核对）',value=raw,disabled=True,key='ext_ocr_'+hashlib.sha256(raw.encode()).hexdigest()[:12])
+            if unknown: st.warning('未匹配代码（未导入）：'+', '.join(unknown[:100]))
+            if not found: st.info('未匹配股票，请检查原文或改用六位代码。'); return
+            data=st.session_state['watch_data']
+            st.dataframe(pd.DataFrame([{'代码':c,'名称':names[c],'状态':'已收藏' if c in data else '待导入'} for c in found]),hide_index=True)
+            selected=st.multiselect('确认需要新增的股票',[c for c in found if c not in data],default=[c for c in found if c not in data],format_func=lambda c:f'{names[c]} ({c})',key='ext_selected')
+            if st.button('💗 确认导入自选',key='ext_save',disabled=not selected):
+                updated=data.copy()
+                for c in selected: updated.setdefault(c,source)
+                if len(updated)>100: st.warning('自选上限100只，请减少选择。'); return
+                save_watch(updated); st.session_state.pop('watch_result',None); st.session_state.pop('ext_result',None)
+                st.session_state['ext_notice']=f'已新增 {len(updated)-len(data)} 只股票'; st.rerun()
+
 def watch_page(years):
+    if st.session_state.get("ext_notice"): st.success(st.session_state.pop("ext_notice"))
+    external_import_page()
     pool=favorites()
     if 'cloud_auth' in st.session_state: st.caption(f'已收藏 {len(pool)} 只股票 · ☁️ 云端账号保存')
     else: st.caption(f'已收藏 {len(pool)} 只股票 · 游客临时收藏，登录后使用云端收藏')
@@ -1240,7 +1325,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.7.5')
+st.markdown('### 股债性价比 ✨ V6.7.6')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)

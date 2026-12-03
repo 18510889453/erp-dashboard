@@ -446,37 +446,58 @@ def compare_page(years):
     labels={c:f'{names.get(c,c)} ({c})' for c in histories}
     common=pd.concat([x.erp.rename(c) for c,x in histories.items()],axis=1).dropna()
     if common.empty: st.warning('没有共同有效ERP日期，无法进行同日排名'); return
-    end=common.index.max(); start=end-pd.DateOffset(years=years) if years else common.index.min()
+    end=common.index.max()
+    period=st.selectbox('对比周期',['近1年','近3年','近5年','近10年','全部','自定义'],index=1,key='compare_period')
+    n={'近1年':1,'近3年':3,'近5年':5,'近10年':10}.get(period)
+    start=max(common.index.min(),end-pd.DateOffset(years=n)) if n else common.index.min()
+    if period=='自定义':
+        dates=st.date_input('对比日期范围',value=(start.date(),end.date()),min_value=common.index.min().date(),max_value=end.date(),format='YYYY/MM/DD',key='compare_dates')
+        if len(dates)!=2: return
+        start,chart_end=map(pd.Timestamp,dates)
+    else: chart_end=end
     rows=[]
     for c,x in histories.items():
         a=x.loc[end]; rows.append({'股票':labels[c],'ERP (%)':a.erp,'历史分位 (%)':a['rank'] if a.get('prior_count',0)>=252 else np.nan,'此前样本':a.get('prior_count',0)})
     table=pd.DataFrame(rows)
     order=st.selectbox('排名依据',['ERP (%)','历史分位 (%)'],key='compare_order')
     st.caption('共同估值日期：'+date_label(end)+'；不足252个此前样本不参与正式分位排名。')
-    st.dataframe(table.sort_values(order,ascending=False,na_position='last'),hide_index=True)
+    st.dataframe(table.sort_values(order,ascending=False,na_position='last'),hide_index=True,column_config={'ERP (%)':st.column_config.NumberColumn(format='%.2f'),'历史分位 (%)':st.column_config.NumberColumn(format='%.2f')})
     metric=st.radio('对比指标',['ERP走势','历史分位走势','股价相对涨跌幅'],horizontal=True,key='compare_metric')
     f=go.Figure(); series={}
     if metric=='股价相对涨跌幅':
-        prices=pd.concat([x.close.rename(c) for c,x in histories.items()],axis=1).loc[start:end].dropna()
+        prices=pd.concat([x.close.rename(c) for c,x in histories.items()],axis=1).loc[start:chart_end].dropna()
         if prices.empty: st.warning('所选区间没有共同股价日期'); return
         prices=prices.loc[(prices>0).all(axis=1)]
         if prices.empty: st.warning('没有有效共同价格'); return
         series={c:(prices[c]/prices[c].iloc[0]-1)*100 for c in prices}
-        st.caption('前复权价格；共同起点 '+date_label(prices.index[0])+'；不代表含股息总回报。')
+        st.caption('前复权价格；共同起点 '+date_label(prices.index[0])+'（0%）；不代表含股息总回报。拖动或缩放不改变基准，请使用对比周期重新计算。')
+        f.add_hline(y=0,line_dash='dash',line_color='#888888')
     else:
         for c,x in histories.items():
             s=x.erp if metric=='ERP走势' else x['rank'].where(x['prior_count']>=252)
-            series[c]=s.loc[start:end]
-    for c,s in series.items(): f.add_trace(go.Scatter(x=s.index,y=s,name=labels[c],connectgaps=False))
+            series[c]=s.loc[start:chart_end]
+    import hashlib
+    for c in pool:
+        if c not in series: continue
+        values=series[c]
+        hue=int(hashlib.sha256(c.encode()).hexdigest()[:8],16)%360
+        f.add_trace(go.Scatter(x=values.index,y=values,name=labels[c],connectgaps=False,line=dict(color=f'hsl({hue},65%,42%)',width=2),hovertemplate='%{y:.2f}%<extra></extra>'))
+    if metric=='ERP走势':
+        for c,values in series.items():
+            jumps=values.dropna().diff().abs()
+            hits=jumps[jumps>=1.5]
+            if not hits.empty:
+                st.warning(f'{labels[c]}：区间内 {len(hits)} 次相邻有效ERP变化达到1.5个百分点，最近一次 {date_label(hits.index[-1])}。可能为财报或数据变化，需核验。')
+    st.caption('价格来源：'+'；'.join(f"{labels[c]}：{x.attrs.get('price_source','未知')}" for c,x in histories.items()))
     if metric=='历史分位走势':
         f.add_hrect(y0=80,y1=100,fillcolor='#a33d50',opacity=.10,line_width=0,layer='below')
         f.add_hrect(y0=0,y1=20,fillcolor='#739acb',opacity=.12,line_width=0,layer='below')
         f.update_yaxes(range=[0,100]); st.caption('80–100与0–20分位为辅助观察带，并非原有标准差信号。')
-    f.update_layout(template='plotly_white',height=480,dragmode='pan',hovermode='x unified',font=dict(size=16),legend=dict(orientation='h',y=-.2),margin=dict(l=10,r=10,t=10,b=50))
+    f.update_layout(template='plotly_white',height=480,dragmode='pan',hovermode='x unified',font=dict(size=16),legend=dict(orientation='h',y=1.02,yanchor='bottom',x=0,font=dict(size=12)),margin=dict(l=10,r=10,t=90,b=35))
     f.update_yaxes(fixedrange=True,title_text=metric+' (%)')
-    f.update_xaxes(type='date',fixedrange=False,hoverformat='%Y/%-m/%-d',tickformat='%-m/%-d',tickformatstops=[dict(dtickrange=[None,'M1'],value='%-m/%-d'),dict(dtickrange=['M1','M12'],value='%Y/%-m'),dict(dtickrange=['M12',None],value='%Y')])
+    f.update_xaxes(range=[start,chart_end] if start<chart_end else None,type='date',fixedrange=False,hoverformat='%Y/%-m/%-d',tickformat='%-m/%-d',tickformatstops=[dict(dtickrange=[None,'M1'],value='%-m/%-d'),dict(dtickrange=['M1','M12'],value='%Y/%-m'),dict(dtickrange=['M12',None],value='%Y')])
     f.update_traces(xhoverformat='%Y/%-m/%-d')
-    st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage']})
+    st.plotly_chart(f,use_container_width=True,key=f'compare_chart_{metric}_{start}_{chart_end}',config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage']})
     export=pd.concat([s.rename(labels[c]) for c,s in series.items()],axis=1)
     export.index=export.index.map(date_label)
     st.download_button('导出对比走势 CSV',export.to_csv().encode('utf-8-sig'),'comparison.csv')
@@ -485,7 +506,7 @@ def compare_page(years):
 
 
 init_watch()
-st.markdown('### 股债性价比 V6.0')
+st.markdown('### 股债性价比 V6.0.1')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')

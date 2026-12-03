@@ -506,7 +506,7 @@ def compare_page(years):
 
 
 init_watch()
-st.markdown('### 股债性价比 V6.1.2')
+st.markdown('### 股债性价比 V6.1.3')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
@@ -602,8 +602,36 @@ def research_page(years):
     table=pd.DataFrame([{'持有交易日':h,**event_stats(r)} for h,r in results.items()])
     fmt={c:'{:.2%}' for c in ['平均收益率','中位收益率','胜率','最差持有期回撤']}
     st.subheader('过去买入后的表现')
-    simple=table[['持有交易日','平均收益率','胜率','样本数']].rename(columns={'持有交易日':'持有天数（交易日）','胜率':'盈利比例'})
-    st.dataframe(simple.style.format({'平均收益率':'{:.2%}','盈利比例':'{:.2%}'},na_rep='—'),hide_index=True)
+    st.caption(f'全历史ERP数据覆盖率：{coverage:.2f}%（以现有价格记录为分母，不代表完整交易日历）。')
+    labels={20:'约1个月',60:'约3个月',120:'约半年',250:'约1年'}
+    def pct(v): return f'{v:+.2%}' if pd.notna(v) else '暂无'
+    for row in table.to_dict('records'):
+        h=row['持有交易日']; n=row['样本数']; win=row['胜率']
+        quality='样本不足' if n<10 else ('覆盖不足' if coverage<90 else '可供探索')
+        with st.container(border=True):
+            st.markdown(f"**{labels[h]}（{h}个交易日）**")
+            c1,c2=st.columns(2)
+            c1.metric('平均收益',pct(row['平均收益率']))
+            c2.metric('历史盈利比例',f'{win:.2%}' if pd.notna(win) else '暂无')
+            st.caption(f'完整样本：{n}次｜{quality}')
+            if n:
+                st.caption('最差持有期回撤：'+pct(row['最差持有期回撤']))
+    st.subheader('一句话看懂结果')
+    usable=table[table['样本数']>0]
+    if usable.empty:
+        st.info('没有完成持有周期的有效样本，暂时无法评价历史表现。')
+    else:
+        best=usable.loc[usable['平均收益率'].idxmax()]; winbest=usable.loc[usable['胜率'].idxmax()]
+        st.write(f"本次历史样本中，{labels[best['持有交易日']]}的平均收益最高（{pct(best['平均收益率'])}，{int(best['样本数'])}次）；{labels[winbest['持有交易日']]}的盈利比例最高（{winbest['胜率']:.2%}，{int(winbest['样本数'])}次）。不同周期样本可能不同，不能据此确定最佳持有时间。")
+        if coverage<90 or (table['样本数']<10).any():
+            st.warning('参考程度：较低。历史覆盖不足或部分周期样本过少，结果容易受个别交易影响。')
+        else:
+            st.info('参考程度：一般（仅按覆盖率和样本数量初筛）。数据来源尚未独立核验，不代表策略可靠。')
+        for col,title in [('平均收益率','历史平均收益'),('胜率','历史盈利比例')]:
+            vals=table[col]*100
+            fig=go.Figure(go.Bar(x=[labels[h] for h in table['持有交易日']],y=vals,marker_color=['#6489b5' if v<0 else '#b94b50' for v in vals],text=[f'{v:.2f}%' if pd.notna(v) else '' for v in vals],textposition='auto',hovertemplate='%{x}：%{y:.2f}%<extra></extra>'))
+            fig.update_layout(template='plotly_white',height=280,title=title,margin=dict(l=10,r=10,t=45,b=30),yaxis=dict(ticksuffix='%',range=[0,100] if col=='胜率' else None),showlegend=False)
+            st.plotly_chart(fig,use_container_width=True,key='bt_summary_'+col,config={'displaylogo':False,'displayModeBar':False})
     with st.expander('完整收益与风险统计'):
         st.dataframe(table.style.format(fmt,na_rep='—'),hide_index=True)
     if (table['样本数']<10).any(): st.warning('部分周期不足10个完整样本，统计稳定性较弱。')

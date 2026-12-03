@@ -202,30 +202,13 @@ html, body, [data-testid="stAppViewContainer"] {font-size:18px;}
 [data-testid="stVerticalBlock"] {gap:0.65rem;}
 
 
-/* Jelly navigation: native input stays accessible; replace visual radio marker. */
-:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] {display:flex!important; flex-direction:row!important; flex-wrap:wrap!important; gap:8px!important;}
-:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label {display:flex!important; flex-direction:row!important; align-items:center!important; gap:7px!important; position:relative; padding:5px 8px!important; border-radius:12px;}
-:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label > :not(:last-child) {position:absolute!important; opacity:0!important; width:1px!important; height:1px!important; overflow:hidden!important; pointer-events:none!important;}
-:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label > :last-child {margin:0!important;}
-:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label::before {content:var(--face); display:inline-flex; align-items:center; justify-content:center; flex:0 0 30px; width:30px; height:32px; font-size:25px; line-height:1; transition:transform .2s cubic-bezier(.2,.8,.4,1.3);}
-:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label:has(input:checked) {background:rgba(150,150,160,.14);}
-:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label:has(input:checked)::before {content:var(--pressed,var(--face)); transform:scale(1.2,.60);}
-:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label:active::before {transform:scale(1.25,.48);}
-:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label:focus-within {outline:2px solid #8a91a0; outline-offset:2px;}
-@media(prefers-reduced-motion:reduce){:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label::before{transition:none!important;}}
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-child(1) { --face:"🤗"; --pressed:"😚"; }
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-child(2) { --face:"😋"; --pressed:"😝"; }
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-child(3) { --face:"🥰"; --pressed:"😙"; }
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-child(4) { --face:"😙"; --pressed:"😣"; }
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-child(5) { --face:"🥳"; --pressed:"😆"; }
-.st-key-nav_v654_stock [role="radiogroup"] label:nth-child(1) { --face:"🐱"; --pressed:"😽"; }
-.st-key-nav_v654_stock [role="radiogroup"] label:nth-child(2) { --face:"🐰"; --pressed:"🐰"; }
-.st-key-nav_v654_research [role="radiogroup"] label:nth-child(1) { --face:"🍓"; --pressed:"🍓"; }
-.st-key-nav_v654_research [role="radiogroup"] label:nth-child(2) { --face:"🍑"; --pressed:"🍑"; }
-.st-key-nav_v654_research [role="radiogroup"] label:nth-child(3) { --face:"🍒"; --pressed:"🍒"; }
-.st-key-nav_v654_research [role="radiogroup"] label:nth-child(4) { --face:"🍋"; --pressed:"🍋"; }
-.st-key-nav_v654_tools [role="radiogroup"] label:nth-child(1) { --face:"🛡️"; --pressed:"🛡️"; }
-.st-key-nav_v654_tools [role="radiogroup"] label:nth-child(2) { --face:"📦"; --pressed:"📦"; }
+/* Navigation uses real buttons, not radio inputs. */
+.st-key-jelly_primary [data-testid="stHorizontalBlock"], .st-key-jelly_secondary [data-testid="stHorizontalBlock"] {flex-wrap:wrap!important; gap:6px!important;}
+.st-key-jelly_primary [data-testid="stColumn"], .st-key-jelly_secondary [data-testid="stColumn"] {flex:0 1 auto!important; width:auto!important; min-width:0!important;}
+.st-key-jelly_primary button, .st-key-jelly_secondary button {border:0!important; padding:5px 9px!important; min-height:40px; border-radius:12px!important; white-space:nowrap;}
+.st-key-jelly_primary button p, .st-key-jelly_secondary button p {white-space:nowrap;}
+.st-key-jelly_primary button[kind="primary"], .st-key-jelly_secondary button[kind="primary"] {background:rgba(150,150,160,.18)!important; color:inherit!important;}
+.st-key-jelly_primary button:active, .st-key-jelly_secondary button:active {transform:scale(.97);}
 </style>""", unsafe_allow_html=True)
 START='20130101'
 
@@ -1109,7 +1092,7 @@ def compare_page(years):
 
 account_panel()
 init_watch()
-st.markdown('### 股债性价比 ✨ V6.6.3')
+st.markdown('### 股债性价比 ✨ V6.6.4')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1370,13 +1353,29 @@ def screen_page(years):
     favorite_button(code,'screen_favorite'); show(histories[code],names[code],years)
 
 NAV = {'股票选择':['个股','批量导入'], '研究与筛选':['估值对比','历史回测','全市场选股','估值预警'], '系统工具':['数据源状态','历史数据库']}
-if 'nav_primary_v654' not in st.session_state:
-    st.session_state['nav_primary_v654']='我的自选'
-primary=st.radio('快捷导航',['大盘','股票选择','我的自选','研究与筛选','系统工具'],horizontal=True,key='nav_primary_v654',label_visibility='collapsed')
+# Explicit button state; no native radio circles are rendered.
+JELLY_FACES={'大盘':('🤗','😚'),'股票选择':('😋','😝'),'我的自选':('🥰','😙'),'研究与筛选':('😙','😣'),'系统工具':('🥳','😆'),'个股':('🐱','😽'),'批量导入':('🐰','🐰'),'估值对比':('🍓','🍓'),'历史回测':('🍑','🍑'),'全市场选股':('🍒','🍒'),'估值预警':('🍋','🍋'),'数据源状态':('🛡️','🛡️'),'历史数据库':('📦','📦')}
+def jelly_nav(options, state_key, default, container_key):
+    if st.session_state.get(state_key) not in options:
+        st.session_state[state_key]=default
+    selected=st.session_state[state_key]
+    def choose(value):
+        st.session_state[state_key]=value
+    with st.container(key=container_key):
+        cols=st.columns(len(options))
+        for i,(col,option) in enumerate(zip(cols,options)):
+            active=option==selected
+            face=JELLY_FACES[option][int(active)]
+            button_key=f'{container_key}_button_{i}'
+            # CSS targets the individual button key; emoji is the only marker.
+            with col:
+                st.button(f'{face} {option}',key=button_key,type='primary' if active else 'secondary',on_click=choose,args=(option,))
+    return selected
+primary=jelly_nav(['大盘','股票选择','我的自选','研究与筛选','系统工具'],'nav_primary_v654','我的自选','jelly_primary')
 if primary in ('大盘','我的自选'):
     mode=primary
 else:
-    mode=st.radio('功能页面',NAV[primary],horizontal=True,key='nav_v654_'+{'股票选择':'stock','研究与筛选':'research','系统工具':'tools'}[primary],label_visibility='collapsed')
+    mode=jelly_nav(NAV[primary],'nav_v654_'+{'股票选择':'stock','研究与筛选':'research','系统工具':'tools'}[primary],NAV[primary][0],'jelly_secondary')
 years=st.session_state.get('chart_years',0)
 if mode not in NAV['系统工具']:
     range_col, refresh_col=st.columns([3,2])

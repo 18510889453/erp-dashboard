@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
+from threading import Lock
 import pandas as pd
 import streamlit as st
 import akshare as ak
@@ -98,7 +99,7 @@ html, body, [data-testid="stAppViewContainer"] {font-size:18px;}
 .block-container {padding-top:2rem; padding-bottom:2rem;}
 </style>""", unsafe_allow_html=True)
 START='20130101' 
-@st.cache_data(ttl=900,show_spinner=False)
+@st.cache_data(ttl=3600,show_spinner=False)
 def bond():
     return clean(ak.bond_zh_us_yield_em(start_date=START),{'日期':'date','中国国债收益率10年':'bond'})
 @st.cache_data(ttl=900,show_spinner=False)
@@ -121,7 +122,7 @@ def finish(x,individual=False):
     x=x.loc[(x.index<today)&(x.index>=pd.Timestamp('2013-01-01'))]
     if not x.erp.notna().any(): raise ValueError('无有效同日估值数据')
     x=stock_bands(x) if individual else bands(x)
-    x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y-%m-%d %H:%M:%S')
+    x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')
     return x
 def call_api(names, **kwargs):
     for name in names:
@@ -135,21 +136,37 @@ def call_api(names, **kwargs):
                     else: raise
     raise RuntimeError('当前 AKShare 版本缺少接口：'+str(names))
 
+@st.cache_resource
+def source_preferences():
+    return {}, Lock()
+
+@st.cache_data(ttl=900,show_spinner=False)
 def stock_price(code,adjust=""):
     symbol=('sh' if code.startswith('6') else 'sz' if code.startswith(('0','3')) else 'bj')+code
     end=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')
     errors=[]
-    for source,names,kwargs,mapping in [
+    sources = [
         ('东方财富',['stock_zh_a_hist_em','stock_zh_a_hist'],dict(symbol=code,period='daily',start_date=START,end_date=end,adjust=adjust),{'日期':'date','收盘':'close'}),
         ('新浪',['stock_zh_a_daily_sina','stock_zh_a_daily'],dict(symbol=symbol,start_date=START,end_date=end,adjust=adjust),{'date':'date','close':'close'}),
-        ('腾讯',['stock_zh_a_hist_tx'],dict(symbol=symbol,start_date=START,end_date=end,adjust=adjust),{'date':'date','close':'close'})]:
+        ('腾讯',['stock_zh_a_hist_tx'],dict(symbol=symbol,start_date=START,end_date=end,adjust=adjust),{'date':'date','close':'close'})]
+    preferences, lock = source_preferences()
+    with lock: preferred = preferences.get(code)
+    sources.sort(key=lambda item: item[0] != preferred)
+    for source,names,kwargs,mapping in sources:
         try:
             p=clean(call_api(names,**kwargs),mapping).dropna(subset=['close'])
             if adjust=='': p=p[p.close>0]
             if p.empty: raise ValueError('无行情')
+            with lock: preferences[code]=source
             return p,source
         except Exception as e: errors.append(source+': '+str(e)[:120])
     raise RuntimeError('行情接口均失败：'+'；'.join(errors))
+
+@st.cache_data(ttl=3600,show_spinner=False)
+def valuation(code,label,day):
+    if label=='百度股市通':
+        return clean(call_api(['stock_zh_valuation_baidu'],symbol=code,indicator='市盈率(TTM)',period='全部'),{'date':'date','value':'pe'})
+    return clean(call_api(['stock_value_em'],symbol=code),{'数据日期':'date','PE(TTM)':'pe'})
 
 @st.cache_data(ttl=900,show_spinner=False)
 def stock(code,adjust="",_shared_bond=None):
@@ -159,11 +176,10 @@ def stock(code,adjust="",_shared_bond=None):
 
         candidates=[]
         errors=[]
-        for label,fetch,mapping in [
-            ('百度股市通',lambda: call_api(['stock_zh_valuation_baidu'],symbol=code,indicator='市盈率(TTM)',period='全部'),{'date':'date','value':'pe'}),
-            ('东方财富估值',lambda: call_api(['stock_value_em'],symbol=code),{'数据日期':'date','PE(TTM)':'pe'})]:
+        day=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y-%m-%d')
+        for label in ['百度股市通','东方财富估值']:
             try:
-                pe=clean(fetch(),mapping)
+                pe=valuation(code,label,day)
                 trial=finish(combine(p,pe,bond() if _shared_bond is None else _shared_bond),individual=True)
                 candidates.append((trial,label))
             except Exception as e: errors.append(label+': '+str(e)[:100])
@@ -175,8 +191,11 @@ def stock(code,adjust="",_shared_bond=None):
     except Exception as e:
         raise RuntimeError('股价已获取（'+source+'），但估值或国债数据失败：'+str(e)) from e
     x.attrs['price_source']=source
-    x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y-%m-%d %H:%M:%S')
+    x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')
     return x
+def date_label(value):
+    d=pd.Timestamp(value)
+    return f'{d.year}/{d.month}/{d.day}'
 def chart(x,title):
     f=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[.59,.41],vertical_spacing=.06)
     red='#a33d50'; blue='#739acb'
@@ -198,16 +217,16 @@ def chart(x,title):
     f.update_yaxes(title_text='价格 / 点位',row=1,col=1); f.update_yaxes(title_text='ERP（百分点）',row=2,col=1)
     f.update_layout(template='plotly_white',height=540,hovermode='x unified',legend=dict(orientation='h',y=-.12),margin=dict(l=10,r=10,t=10,b=40))
     f.update_yaxes(fixedrange=True)
-    f.update_xaxes(fixedrange=False, type='date', tickformat='%-m/%-d', tickformatstops=[dict(dtickrange=[None, 'M1'], value='%-m/%-d'), dict(dtickrange=['M1', 'M12'], value='%Y/%-m'), dict(dtickrange=['M12', None], value='%Y')])
-    f.update_layout(dragmode='pan',font=dict(size=16),legend=dict(font=dict(size=14)))
+    f.update_xaxes(fixedrange=False, type='date', hoverformat='%Y/%-m/%-d', tickformat='%-m/%-d', tickformatstops=[dict(dtickrange=[None, 'M1'], value='%-m/%-d'), dict(dtickrange=['M1', 'M12'], value='%Y/%-m'), dict(dtickrange=['M12', None], value='%Y')])
+    f.update_traces(xhoverformat='%Y/%-m/%-d'); f.update_layout(dragmode='pan',font=dict(size=16),legend=dict(font=dict(size=14)))
     st.caption('左右拖动时间轴；使用 + / − 横向缩放，重置恢复全部时间范围。')
     st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage','toggleSpikelines','hoverClosestCartesian','hoverCompareCartesian']})
 def summary(x):
     a=x.dropna(subset=['erp']).iloc[-1]; c=st.columns(3)
     c[0].metric('共同数据日价格',f'{a.close:,.2f}'); c[1].metric('ERP',f'{a.erp:.2f}%'); c[2].metric('历史分位',f'{a["rank"]:.1f}%' if pd.notna(a['rank']) else '样本不足')
-    st.caption(f'共同数据日：{a.name.date()}｜有效样本 {x.erp.count()}｜不含当日数据')
+    st.caption(f"共同数据日：{date_label(a.name)}｜有效样本 {x.erp.count()}｜不含当日数据")
     if 'prior_count' in x:
-        st.caption(f'此前有效样本：{int(a.prior_count)} / 252；估值覆盖：{x.erp.first_valid_index().date()} 至 {a.name.date()}；估值来源：{x.attrs.get("valuation_source","未知")}；价格口径：{x.attrs.get("adjust","未知")}')
+        st.caption(f'此前有效样本：{int(a.prior_count)} / 252；估值覆盖：{date_label(x.erp.first_valid_index())} 至 {date_label(a.name)}；估值来源：{x.attrs.get("valuation_source","未知")}；价格口径：{x.attrs.get("adjust","未知")}')
     age=(pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-a.name).days
     if age>7: st.warning('数据可能过期，暂停信号')
     elif pd.isna(a.z): st.info('历史样本不足或波动为零，暂无信号')
@@ -228,7 +247,7 @@ def with_progress(fetch):
         bar.empty()
         raise
 
-st.markdown('### 股债性价比 V5.5.3')
+st.markdown('### 股债性价比 V5.6')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 mode=st.radio('功能',['大盘','个股','批量导入','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
@@ -255,18 +274,20 @@ def main():
                 started=time.monotonic()
                 progress=st.progress(0,text='准备查询：获取共享国债数据')
                 shared=bond()
-                progress.progress(0,text=f'正在查询 0/{len(pool)} 只股票（最多3只并行）')
+                workers=min(5,len(pool)) if len(pool)>=8 else min(3,len(pool))
+                progress.progress(0,text=f'正在查询 0/{len(pool)} 只股票（最多{workers}只并行）')
                 rows=[]
                 histories={}
                 output=st.empty()
                 def fetch_one(code):
+                    tick=time.monotonic()
                     try:
                         x=stock(code,_shared_bond=shared)
                         a=x.dropna(subset=['erp']).iloc[-1]
-                        return {'代码':code,'日期':str(a.name.date()),'ERP':a.erp,'历史分位':a['rank'],'状态':'历史数据'},x
+                        return {'代码':code,'日期':str(date_label(a.name)),'ERP':a.erp,'历史分位':a['rank'],'状态':'历史数据','耗时(秒)':round(time.monotonic()-tick,2),'行情来源':x.attrs.get('price_source',''),'估值来源':x.attrs.get('valuation_source','')},x
                     except Exception as e:
-                        return {'代码':code,'状态':str(e)[:150]},None
-                with ThreadPoolExecutor(max_workers=3) as executor:
+                        return {'代码':code,'状态':str(e)[:150],'耗时(秒)':round(time.monotonic()-tick,2)},None
+                with ThreadPoolExecutor(max_workers=workers) as executor:
                     futures={executor.submit(fetch_one,c):c for c in pool}
                     for future in as_completed(futures):
                         row,history=future.result()
@@ -275,7 +296,7 @@ def main():
                         progress.progress(len(rows)/len(pool),text=f'已完成 {len(rows)}/{len(pool)}：{futures[future]}')
                         output.dataframe(pd.DataFrame(rows))
                 output.empty()
-                st.session_state['batch_result']=(pool,pd.DataFrame(rows),histories,time.monotonic()-started)
+                st.session_state['batch_result']=(pool,pd.DataFrame(rows),histories,time.monotonic()-started,workers)
             saved=st.session_state.get('batch_result')
             if saved is not None and saved[0]==pool:
                 table=saved[1]
@@ -287,8 +308,8 @@ def main():
                 table=table.reset_index(drop=True).copy()
                 table.insert(0,'名称',table['代码'].map(names).fillna(table['代码']))
                 histories=saved[2]
-                st.caption(f'成功 {len(histories)}/{len(pool)} 只｜耗时 {saved[3]:.1f} 秒｜点击表格行查看走势图')
-                display=table[[c for c in ['名称','ERP','历史分位','代码','日期','状态'] if c in table]].copy()
+                st.caption(f'成功 {len(histories)}/{len(pool)} 只｜耗时 {saved[3]:.1f} 秒｜最多 {saved[4] if len(saved)>4 else 3} 只并行｜点击表格行查看走势图')
+                display=table[[c for c in ['名称','ERP','历史分位','代码','日期','状态','耗时(秒)','行情来源','估值来源'] if c in table]].copy()
                 for col in ['ERP','历史分位']:
                     if col in display: display[col]=display[col].map(lambda v:f'{v:.2f}%' if pd.notna(v) else '—')
                 event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='batch_table_'+order+'_'+','.join(pool))
@@ -308,7 +329,7 @@ def main():
             if years: r=r.loc[r.index>=x.index.max()-pd.DateOffset(years=years)]
             if len(r)<30: st.warning('样本不足'); return
             st.caption('按标准差五档模拟权益权重20/35/50/65/80%；次日收盘调仓；现金零收益；指数不含股息。')
-            nav=(1+r[['strategy','benchmark']]).cumprod().rename(columns={'strategy':'策略','benchmark':'指数持有'}); f=go.Figure([go.Scatter(x=nav.index,y=nav[c],name=c) for c in nav]); f.update_layout(template='plotly_white',dragmode='pan',font=dict(size=16),height=400); f.update_yaxes(fixedrange=True); f.update_xaxes(type='date', fixedrange=False, tickformat='%-m/%-d', tickformatstops=[dict(dtickrange=[None, 'M1'], value='%-m/%-d'), dict(dtickrange=['M1', 'M12'], value='%Y/%-m'), dict(dtickrange=['M12', None], value='%Y')]); st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage']}); st.dataframe(pd.DataFrame({'策略':metrics(r.strategy),'指数持有':metrics(r.benchmark)}).style.format('{:.2%}'))
+            nav=(1+r[['strategy','benchmark']]).cumprod().rename(columns={'strategy':'策略','benchmark':'指数持有'}); f=go.Figure([go.Scatter(x=nav.index,y=nav[c],name=c) for c in nav]); f.update_layout(template='plotly_white',dragmode='pan',font=dict(size=16),height=400); f.update_yaxes(fixedrange=True); f.update_xaxes(type='date', fixedrange=False, hoverformat='%Y/%-m/%-d', tickformat='%-m/%-d', tickformatstops=[dict(dtickrange=[None, 'M1'], value='%-m/%-d'), dict(dtickrange=['M1', 'M12'], value='%Y/%-m'), dict(dtickrange=['M12', None], value='%Y')]); f.update_traces(xhoverformat='%Y/%-m/%-d'); st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage']}); st.dataframe(pd.DataFrame({'策略':metrics(r.strategy),'指数持有':metrics(r.benchmark)}).style.format('{:.2%}'))
             st.download_button('导出回测',r.to_csv().encode('utf-8-sig'),'backtest.csv')
     except Exception as e: st.error('数据获取或计算失败，没有使用模拟行情。'); st.code(str(e))
 main()

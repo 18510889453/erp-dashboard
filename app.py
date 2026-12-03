@@ -202,33 +202,30 @@ html, body, [data-testid="stAppViewContainer"] {font-size:18px;}
 [data-testid="stVerticalBlock"] {gap:0.65rem;}
 
 
-/* Jelly navigation: retain native radio accessibility and keyboard behavior. */
-.st-key-nav_primary_v654 [role="radiogroup"] label, [class*="st-key-nav_v654_"] [role="radiogroup"] label {position:relative; border-radius:12px; padding:5px 8px; transition:background .18s;}
-.st-key-nav_primary_v654 [role="radiogroup"] label > div:first-child, [class*="st-key-nav_v654_"] [role="radiogroup"] label > div:first-child {position:absolute; opacity:0; width:1px; height:1px; overflow:hidden;}
-.st-key-nav_primary_v654 [role="radiogroup"] label:focus-within, [class*="st-key-nav_v654_"] [role="radiogroup"] label:focus-within {outline:2px solid #8a91a0; outline-offset:2px;}
-.st-key-nav_primary_v654 [role="radiogroup"] label::before, [class*="st-key-nav_v654_"] [role="radiogroup"] label::before {display:inline-block; font-size:25px; line-height:1.25; flex-shrink:0; transition:transform .2s cubic-bezier(.2,.8,.4,1.3);}
-.st-key-nav_primary_v654 label:has(input:checked), [class*="st-key-nav_v654_"] label:has(input:checked) {background:rgba(150,150,160,.14);}
-.st-key-nav_primary_v654 label:has(input:checked)::before, [class*="st-key-nav_v654_"] label:has(input:checked)::before {transform:scale(1.2,.60);}
-.st-key-nav_primary_v654 label:active::before, [class*="st-key-nav_v654_"] label:active::before {transform:scale(1.25,.48);}
-@media(prefers-reduced-motion:reduce){.st-key-nav_primary_v654 label::before,[class*="st-key-nav_v654_"] label::before{transition:none!important;}}
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(1)::before {content:"🤗";}
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(1):has(input:checked)::before {content:"😚";}
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(2)::before {content:"😋";}
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(2):has(input:checked)::before {content:"😝";}
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(3)::before {content:"🥰";}
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(3):has(input:checked)::before {content:"😙";}
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(4)::before {content:"😙";}
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(4):has(input:checked)::before {content:"😣";}
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(5)::before {content:"🥳";}
-.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(5):has(input:checked)::before {content:"😆";}
-.st-key-nav_v654_股票选择 [role="radiogroup"] label:nth-of-type(1)::before {content:"🐱";}
-.st-key-nav_v654_股票选择 [role="radiogroup"] label:nth-of-type(2)::before {content:"🐰";}
-.st-key-nav_v654_研究与筛选 [role="radiogroup"] label:nth-of-type(1)::before {content:"🍓";}
-.st-key-nav_v654_研究与筛选 [role="radiogroup"] label:nth-of-type(2)::before {content:"🍑";}
-.st-key-nav_v654_研究与筛选 [role="radiogroup"] label:nth-of-type(3)::before {content:"🍒";}
-.st-key-nav_v654_研究与筛选 [role="radiogroup"] label:nth-of-type(4)::before {content:"🍋";}
-.st-key-nav_v654_系统工具 [role="radiogroup"] label:nth-of-type(1)::before {content:"🛡️";}
-.st-key-nav_v654_系统工具 [role="radiogroup"] label:nth-of-type(2)::before {content:"📦";}
+/* Jelly navigation: native input stays accessible; replace visual radio marker. */
+:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] {display:flex!important; flex-direction:row!important; flex-wrap:wrap!important; gap:8px!important;}
+:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label {display:flex!important; flex-direction:row!important; align-items:center!important; gap:7px!important; position:relative; padding:5px 8px!important; border-radius:12px;}
+:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label > :not(:last-child) {position:absolute!important; opacity:0!important; width:1px!important; height:1px!important; overflow:hidden!important; pointer-events:none!important;}
+:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label > :last-child {margin:0!important;}
+:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label::before {content:var(--face); display:inline-flex; align-items:center; justify-content:center; flex:0 0 30px; width:30px; height:32px; font-size:25px; line-height:1; transition:transform .2s cubic-bezier(.2,.8,.4,1.3);}
+:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label:has(input:checked) {background:rgba(150,150,160,.14);}
+:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label:has(input:checked)::before {content:var(--pressed,var(--face)); transform:scale(1.2,.60);}
+:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label:active::before {transform:scale(1.25,.48);}
+:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label:focus-within {outline:2px solid #8a91a0; outline-offset:2px;}
+@media(prefers-reduced-motion:reduce){:is(.st-key-nav_primary_v654,.st-key-nav_v654_stock,.st-key-nav_v654_research,.st-key-nav_v654_tools) [role="radiogroup"] label::before{transition:none!important;}}
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-child(1) { --face:"🤗"; --pressed:"😚"; }
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-child(2) { --face:"😋"; --pressed:"😝"; }
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-child(3) { --face:"🥰"; --pressed:"😙"; }
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-child(4) { --face:"😙"; --pressed:"😣"; }
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-child(5) { --face:"🥳"; --pressed:"😆"; }
+.st-key-nav_v654_stock [role="radiogroup"] label:nth-child(1) { --face:"🐱"; --pressed:"😽"; }
+.st-key-nav_v654_stock [role="radiogroup"] label:nth-child(2) { --face:"🐰"; --pressed:"🐰"; }
+.st-key-nav_v654_research [role="radiogroup"] label:nth-child(1) { --face:"🍓"; --pressed:"🍓"; }
+.st-key-nav_v654_research [role="radiogroup"] label:nth-child(2) { --face:"🍑"; --pressed:"🍑"; }
+.st-key-nav_v654_research [role="radiogroup"] label:nth-child(3) { --face:"🍒"; --pressed:"🍒"; }
+.st-key-nav_v654_research [role="radiogroup"] label:nth-child(4) { --face:"🍋"; --pressed:"🍋"; }
+.st-key-nav_v654_tools [role="radiogroup"] label:nth-child(1) { --face:"🛡️"; --pressed:"🛡️"; }
+.st-key-nav_v654_tools [role="radiogroup"] label:nth-child(2) { --face:"📦"; --pressed:"📦"; }
 </style>""", unsafe_allow_html=True)
 START='20130101'
 
@@ -1112,7 +1109,7 @@ def compare_page(years):
 
 account_panel()
 init_watch()
-st.markdown('### 股债性价比 ✨ V6.6.2')
+st.markdown('### 股债性价比 ✨ V6.6.3')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1379,7 +1376,7 @@ primary=st.radio('快捷导航',['大盘','股票选择','我的自选','研究�
 if primary in ('大盘','我的自选'):
     mode=primary
 else:
-    mode=st.radio('功能页面',NAV[primary],horizontal=True,key='nav_v654_'+primary,label_visibility='collapsed')
+    mode=st.radio('功能页面',NAV[primary],horizontal=True,key='nav_v654_'+{'股票选择':'stock','研究与筛选':'research','系统工具':'tools'}[primary],label_visibility='collapsed')
 years=st.session_state.get('chart_years',0)
 if mode not in NAV['系统工具']:
     range_col, refresh_col=st.columns([3,2])

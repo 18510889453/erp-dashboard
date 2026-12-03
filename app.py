@@ -638,8 +638,62 @@ def summary(x):
     elif pd.isna(a.z): st.info('历史样本不足或波动为零，暂无信号')
     elif a.get('prior_count',252)<252: st.warning('短历史参考：不足252个此前样本，不提供正式机会或风险信号')
     else: st.info('机会观察区' if a.z>=1 else '风险观察区' if a.z<=-1 else '正常估值区')
+def valuation_insight(x):
+    """Deterministic interpretation; no new network calls or predictive score."""
+    v=x.dropna(subset=['erp']); a=v.iloc[-1]
+    state=quality_status(x)
+    age=(pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-a.name).days
+    if state in ('待复核','旧数据未自检','历史快照') or age>7 or pd.isna(a['rank']) or a.get('prior_count',252)<252 or pd.isna(a.z):
+        return {'blocked':True,'reason':f'{state}；数据时效、历史样本或统计条件不足，暂不生成估值倾向。'}
+    rank_value=float(a['rank']); z=float(a.z)
+    p=x.loc[:a.name]; close=p.close
+    ret={n:float(close.iloc[-1]/close.iloc[-n-1]-1) for n in (20,60,250) if len(close)>n and np.isfinite(close.iloc[-n-1]) and close.iloc[-n-1]>0}
+    trend='价格趋势样本不足' if 60 not in ret else ('近60个价格记录仍在下跌' if ret[60]<0 else '近60个价格记录上涨' if ret[60]>0 else '近60个价格记录持平')
+    if z>=1 and rank_value>=80:
+        view='相对估值吸引力较高'; advice='纳入观察名单，核对盈利可持续性及价格趋势；不要仅凭低估交易。'
+    elif z<=-1 and rank_value<=20:
+        view='相对估值吸引力较低'; advice='关注估值回撤风险，避免仅因近期上涨而追高。'
+    else:
+        view='中性观察 / 指标未形成一致极端信号'; advice='继续观察估值变化及盈利情况，不宜仅凭当前ERP作交易判断。'
+    change=None
+    if len(v)>1:
+        b=v.iloc[-2]; change=(float(100/a.pe-100/b.pe),float(b.bond-a.bond),b.name)
+    # Use only prior completed, non-overlapping events; fixed rank buckets avoid optimizing thresholds.
+    p=p.copy(); p['bt_rank']=rank(p.erp,252)
+    lo,hi=(80,100) if rank_value>=80 else (0,20) if rank_value<20 else (20,80)
+    mask=p['bt_rank'].ge(lo)&(p['bt_rank'].le(hi) if hi==100 else p['bt_rank'].lt(hi))
+    stats=[]
+    for n in (20,60,120,250):
+        r=event_samples(p,mask,n,cost=.001,independent=True)
+        s=event_stats(r); stats.append({'持有期（价格记录）':n,**s})
+    return dict(blocked=False,view=view,advice=advice,trend=trend,ret=ret,change=change,stats=stats,bucket=f'{lo}–{hi}%',state=state,date=a.name,rank=rank_value,z=z,erp=float(a.erp))
+
+def insight_panel(x,title):
+    st.markdown('#### 🧠 智能估值分析')
+    d=valuation_insight(x)
+    if d['blocked']:
+        st.warning(d['reason']); return
+    st.write(f"**{d['view']}**｜ERP {d['erp']:.2f}% · 历史分位 {d['rank']:.1f}% · {d['z']:+.2f}σ")
+    st.caption('分析截至 '+date_label(d['date'])+'｜'+d['state'])
+    if d['state']=='部分验证': st.caption('部分数据未独立交叉验证，以下仅为条件性解读。')
+    if d['ret']: st.write('📈 价格变化：'+'；'.join(f'近{n}期 {r:+.2%}' for n,r in d['ret'].items())+'。'+d['trend']+'，不代表未来走势。')
+    if d['change'] is not None:
+        e,b,day=d['change']; st.write(f'🔍 较上一有效日（{date_label(day)}），ERP变化 {e+b:+.2f} 个百分点，其中盈利收益率贡献 {e:+.2f}，国债收益率贡献 {b:+.2f}。')
+    st.write('💡 **观察建议：** '+d['advice'])
+    st.caption('未验证财报披露时点、盈利质量及完整交易日历；低估不等于见底。价格收益不等于含股息总收益。大盘估值与价格采用不同指数口径。')
+    with st.expander('📚 历史相似估值表现（研究参考）'):
+        st.caption('历史分位区间 '+d['bucket']+'；仅此前已结束样本，次期收盘入场，不重叠，单边成本0.1%。周期按有效价格记录计。')
+        rows=[]
+        for s in d['stats']:
+            count=s['样本数']; rows.append({'持有期':s['持有期（价格记录）'],'样本数':count,**{k:(f'{s[k]:+.2%}' if count>=10 and pd.notna(s[k]) else '样本不足') for k in ('平均收益率','中位收益率','最差持有期回撤')},'历史胜率':f"{s['胜率']:.1%}" if count>=10 else '样本不足'})
+        st.dataframe(pd.DataFrame(rows),hide_index=True)
+        st.caption('不足10个样本不展示统计值；历史胜率不是未来上涨概率。历史估值可能含事后修订，尚未做样本外验证。未复权价格可能受除权除息影响。')
+    st.caption('规则生成的研究参考，不是个性化投资建议。')
+
 def show(x,title,years):
     summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')+'｜估值来源：'+x.attrs.get('valuation_source','未知')+'｜国债来源：'+x.attrs.get('bond_source','未知')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
+    try: insight_panel(x,title)
+    except Exception: st.warning('智能分析暂不可用，原始行情与图表仍可查看。')
     with st.expander('导出数据'):
         export_buttons(x,'data',True)
 def market_dashboard(x):
@@ -1114,7 +1168,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.6.9')
+st.markdown('### 股债性价比 ✨ V6.7.0')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)

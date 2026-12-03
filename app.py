@@ -491,6 +491,7 @@ def index_data(code):
     if raw.empty or not raw['指数代码'].astype(str).str.zfill(6).eq(code).all(): raise ValueError('指数身份无法核验')
     return raw
 def market_online():
+    report_stage(10, "获取大盘价格")
 
     try:
         price=incremental_raw('index:sina',lambda since:direct_sina('sh000001',max(60,(pd.Timestamp.now().normalize()-pd.Timestamp(since)).days+10) if since else 4000)); price_source='新浪原始API'
@@ -502,11 +503,13 @@ def market_online():
         except Exception:
             price=clean(ak.index_zh_daily_sina(symbol='sh000001'),{'date':'date','close':'close'}); price_source='AKShare新浪'
 
+    report_stage(30, "获取指数估值")
     try: pe=incremental_raw("index:csindex",direct_index); valuation_source='中证原始API'
     except Exception: pe=clean(index_data('000985'),{'日期':'date','滚动市盈率':'pe'}); valuation_source='AKShare中证'
 
+    report_stage(50, "获取国债收益率")
     b=bond()
-
+    report_stage(75, "计算ERP及历史统计并自检")
     x=finish(combine(price,pe,b)); x.attrs.update(price_source=price_source,valuation_source=valuation_source); return x
 def finish(x,individual=False):
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
@@ -571,14 +574,17 @@ def valuation(code,label,day):
 
 def stock_online(code,adjust="",_shared_bond=None):
 
+    report_stage(10, "获取个股价格")
     p,source=stock_price(code,adjust)
     try:
 
         candidates=[]
         errors=[]
         day=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y-%m-%d')
+        report_stage(20, "获取国债收益率")
         shared_bond=bond() if _shared_bond is None else _shared_bond
-        for label in ['东方财富原始API','百度股市通','东方财富估值','乐咕乐股']:
+        for i,label in enumerate(['东方财富原始API','百度股市通','东方财富估值','乐咕乐股']):
+            report_stage(30+i*13, f'估值来源 {i+1}/4：{label}（获取及自检）')
             try:
                 pe=valuation(code,label,day)
                 trial=finish(combine(p,pe,shared_bond),individual=True)
@@ -586,6 +592,7 @@ def stock_online(code,adjust="",_shared_bond=None):
             except Exception as e: errors.append(label+': '+str(e)[:100])
         if not candidates: raise ValueError('；'.join(errors))
 
+        report_stage(85, "同日PE交叉验证")
         x,label=max(candidates,key=lambda t:(t[0].erp.last_valid_index(),t[0].erp.count()))
         a=x.dropna(subset=['erp']).iloc[-1]
         peers=[float(t.loc[a.name,'pe']) for t,l in candidates if l!=label and a.name in t.index and pd.notna(t.loc[a.name,'pe']) and ('东方财富' not in l or '东方财富' not in label)]
@@ -803,16 +810,29 @@ def market_dashboard(x):
     st.caption('数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')+'｜不含当日数据；分位变化并非收益率。')
     st.caption('仪表以此前10年ERP均值及标准差为依据，历史分位不是上涨概率。')
 
+from contextvars import ContextVar
+_progress_callback=ContextVar('erp_progress_callback',default=None)
+
+def report_stage(value,text):
+    callback=_progress_callback.get()
+    if callback is not None: callback(value,text)
+
 def with_progress(fetch):
-    bar=st.progress(0,text='准备查询（可能使用缓存）')
+    started=time.monotonic()
+    bar=st.progress(0,text='准备查询：检查缓存（阶段进度）')
+    def update(value,text):
+        bar.progress(value,text=f'{value}% · {text} · 已耗时 {time.monotonic()-started:.1f}秒（阶段进度）')
+    token=_progress_callback.set(update)
     try:
-        bar.progress(15,text='🐢 正在努力搬运数据…（可能使用缓存）')
         result=fetch()
-        bar.progress(100,text='🎉 数据准备好啦！')
+        status=result.attrs.get('storage_status','查询结束')
+        update(100,status)
         return result
     except Exception:
-        bar.empty()
+        st.caption('查询失败，进度已停止。')
         raise
+    finally:
+        _progress_callback.reset(token)
 
 def normalize_watch(value):
     if not isinstance(value,dict): return {}
@@ -1048,6 +1068,7 @@ def monitor_data(pool, refresh=False, interval=3600):
     if refresh or saved is None or saved[0]!=pool or saved[1]!=day or len(saved)<5 or time.time()-saved[4]>=interval:
         progress=st.progress(0,text='准备更新自选股')
         shared=bond(); histories={}; rows=[]
+        progress.progress(0,text=f"国债数据已获取，正在核验 0/{len(pool)} 只股票")
         def fetch(c):
             try:
                 x=stock(c,_shared_bond=shared); a=x.dropna(subset=['erp']).iloc[-1]
@@ -1060,7 +1081,7 @@ def monitor_data(pool, refresh=False, interval=3600):
             for i,f in enumerate(as_completed([executor.submit(fetch,c) for c in pool]),1):
                 c,x,row=f.result(); rows.append(row)
                 if x is not None: histories[c]=x
-                progress.progress(i/len(pool),text=f'已完成 {i}/{len(pool)}')
+                progress.progress(i/len(pool),text=f'已完成 {i}/{len(pool)}（{i/len(pool):.0%}）：{c}')
         saved=(pool,day,pd.DataFrame(rows),histories,time.time())
         st.session_state['watch_result']=saved
     return saved
@@ -1135,21 +1156,41 @@ def external_file_text(file):
         except UnicodeError: pass
     raise ValueError('无法识别文件编码')
 
-def external_ocr(file):
+def external_ocr(file, update=lambda p,t:None):
     import shutil,subprocess
-    from PIL import Image
+    from PIL import Image, ImageOps, ImageFilter
     from io import BytesIO
-    if not shutil.which('tesseract'): raise ValueError('服务器未安装OCR组件，请用iPhone实况文本复制截图文字，再粘贴导入。')
+    if not shutil.which('tesseract'): raise ValueError('服务器未安装OCR组件，请使用文本导入。')
     raw=file.getvalue()
     if len(raw)>8_000_000: raise ValueError('截图不得超过8MB')
+    update(5,'裁剪及增强截图')
     with Image.open(BytesIO(raw)) as im:
         if im.width*im.height>20_000_000: raise ValueError('截图尺寸过大')
-        im=im.convert('RGB'); im.thumbnail((2400,4000)); buf=BytesIO(); im.save(buf,format='PNG')
+        im=ImageOps.exif_transpose(im).convert('L')
+        im=im.crop((0,0,int(im.width*.38),im.height))
+        im=ImageOps.autocontrast(im,cutoff=1)
+        if im.width<700: im=im.resize((im.width*2,im.height*2),Image.Resampling.LANCZOS)
+        im=im.filter(ImageFilter.SHARPEN)
+        buf=BytesIO(); im.save(buf,format='PNG')
     langs=subprocess.run(['tesseract','--list-langs'],capture_output=True,text=True,timeout=10).stdout.splitlines()
     lang='chi_sim+eng' if 'chi_sim' in langs else 'eng'
-    result=subprocess.run(['tesseract','stdin','stdout','-l',lang,'--psm','6'],input=buf.getvalue(),capture_output=True,timeout=45)
-    if result.returncode: raise ValueError('截图识别失败，请尝试文本导入')
-    return result.stdout.decode('utf-8')
+    def run(args):
+        r=subprocess.run(['tesseract','stdin','stdout']+args,input=buf.getvalue(),capture_output=True,timeout=45)
+        if r.returncode: raise ValueError('OCR执行失败，请尝试文本导入')
+        return r.stdout.decode('utf-8')
+    update(25,'识别左侧名称及代码')
+    text=run(['-l',lang,'--psm','11'])
+    update(65,'专门识别六位数字代码')
+    digits=run(['-l','eng','--psm','11','-c','tessedit_char_whitelist=0123456789'])
+    update(100,'截图识别完成')
+    return text+'\n'+digits
+
+# Index codes can collide with A-share codes; do not import them as stocks.
+EXTERNAL_INDEX_CODES={'000852','000300','399673','000001','000016','000905','399001','399006','000985'}
+def external_safe_candidates(raw,names):
+    found,unknown=external_candidates(raw,names)
+    blocked=set(found+unknown)&EXTERNAL_INDEX_CODES
+    return [c for c in found if c not in blocked],sorted(set(unknown)|blocked)
 
 def external_import_page():
     with st.expander('📥 外部自选导入'):
@@ -1167,19 +1208,33 @@ def external_import_page():
             st.session_state.pop('ext_result',None)
             try:
                 if len(uploads)>5: raise ValueError('每次最多5个文件')
+                progress=st.progress(0,text='准备识别名单（阶段进度）')
                 if uploads:
-                    with st.spinner('正在读取名单…'):
-                        raw='\n'.join((external_ocr(f) if method=='截图导入' else external_file_text(f)) for f in uploads)
+                    parts=[]
+                    for i,f in enumerate(uploads):
+                        progress.progress(int(70*i/len(uploads)),text=f'正在读取 {i+1}/{len(uploads)}：{f.name}')
+                        parts.append(external_ocr(f,lambda p,t:progress.progress(int(70*(i+p/100)/len(uploads)),text=f'第 {i+1}/{len(uploads)} 张：{t}')) if method=='截图导入' else external_file_text(f))
+                        progress.progress(int(70*(i+1)/len(uploads)),text=f'已读取 {i+1}/{len(uploads)}')
+                    raw='\n'.join(parts)
+                progress.progress(75,text='加载股票名称库')
                 names,_=stock_names()
                 if not names: raise ValueError('股票名称库暂不可用，请稍后重试')
-                found,unknown=external_candidates(raw,names)
+                progress.progress(90,text="匹配股票名称及代码、去重")
+                found,unknown=external_safe_candidates(raw,names) if method=='截图导入' else external_candidates(raw,names)
                 st.session_state['ext_result']=(source,method,raw,found,unknown,{c:names[c] for c in found})
                 st.session_state.pop('ext_selected',None)
-            except Exception as e: st.warning(str(e))
+                progress.progress(100,text=f'识别完成：匹配 {len(found)} 只，等待确认')
+            except Exception as e: st.warning('导入识别失败：'+str(e))
         result=st.session_state.get('ext_result')
         if result and result[:2]==(source,method):
             _,_,raw,found,unknown,names=result
-            if method=='截图导入': st.text_area('识别原文（供核对）',value=raw,disabled=True,key='ext_ocr_'+hashlib.sha256(raw.encode()).hexdigest()[:12])
+            if method=='截图导入':
+                edited=st.text_area('识别原文（可修改后重新匹配）',value=raw,key='ext_ocr_'+hashlib.sha256(raw.encode()).hexdigest()[:12])
+                if st.button('重新匹配修改后的文字',key='ext_rematch'):
+                    all_names,_=stock_names(); found,unknown=external_safe_candidates(edited,all_names)
+                    st.session_state['ext_result']=(source,method,edited,found,unknown,{c:all_names[c] for c in found})
+                    st.session_state.pop('ext_selected',None); st.rerun()
+                st.caption('截图中指数及可能冲突的代码暂不自动导入；ETF暂不支持个股ERP。')
             if unknown: st.warning('未匹配代码（未导入）：'+', '.join(unknown[:100]))
             if not found: st.info('未匹配股票，请检查原文或改用六位代码。'); return
             data=st.session_state['watch_data']
@@ -1189,7 +1244,10 @@ def external_import_page():
                 updated=data.copy()
                 for c in selected: updated.setdefault(c,source)
                 if len(updated)>100: st.warning('自选上限100只，请减少选择。'); return
-                save_watch(updated); st.session_state.pop('watch_result',None); st.session_state.pop('ext_result',None)
+                progress=st.progress(50,text='正在保存收藏（阶段进度）')
+                save_watch(updated)
+                progress.progress(100,text='收藏保存完成')
+                st.session_state.pop('watch_result',None); st.session_state.pop('ext_result',None)
                 st.session_state['ext_notice']=f'已新增 {len(updated)-len(data)} 只股票'; st.rerun()
 
 def watch_page(years):
@@ -1239,7 +1297,9 @@ def compare_page(years):
     pool=list(dict.fromkeys(chosen+codes(entered)))
     if len(pool)>10: st.warning('最多对比10只股票'); return
     if st.button('开始对比',key='compare_run') and pool:
-        shared=bond(); histories={}; errors={}; progress=st.progress(0)
+        progress=st.progress(0,text="正在获取共享国债数据")
+        shared=bond(); histories={}; errors={}
+        progress.progress(0,text=f"正在核验 0/{len(pool)} 只股票")
         def fetch(c):
             try: return c,stock(c,'qfq',_shared_bond=shared),None
             except Exception as e: return c,None,str(e)[:150]
@@ -1248,7 +1308,7 @@ def compare_page(years):
                 c,x,e=f.result()
                 if x is not None: histories[c]=x
                 else: errors[c]=e
-                progress.progress(i/len(pool),text=f'已完成 {i}/{len(pool)}')
+                progress.progress(i/len(pool),text=f'已完成 {i}/{len(pool)}（{i/len(pool):.0%}）：{c}')
         st.session_state['compare_result']=(pool,histories,errors)
     saved=st.session_state.get('compare_result')
     if not saved or saved[0]!=pool: return
@@ -1325,7 +1385,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.7.6')
+st.markdown('### 股债性价比 ✨ V6.7.8')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1557,7 +1617,7 @@ def screen_page(years):
             for i,f in enumerate(as_completed([ex.submit(fetch,c) for c in pool]),1):
                 c,x,row=f.result(); rows.append(row)
                 if x is not None: histories[c]=x
-                progress.progress(i/len(pool),text=f'历史核验 {i}/{len(pool)}')
+                progress.progress(i/len(pool),text=f'历史核验 {i}/{len(pool)}（{i/len(pool):.0%}）：{c}')
         st.session_state['screen_result']=(raw.shape[0],stamp,date_label(b.date),float(b.bond),candidates,pd.DataFrame(rows),histories,minimum,limit,exclude,source)
     saved=st.session_state.get('screen_result')
     if not saved: return
@@ -1709,7 +1769,7 @@ def main():
                         row,history=future.result()
                         rows.append(row)
                         if history is not None: histories[row['代码']]=history
-                        progress.progress(len(rows)/len(pool),text=f'已完成 {len(rows)}/{len(pool)}：{futures[future]}')
+                        progress.progress(len(rows)/len(pool),text=f'已完成 {len(rows)}/{len(pool)}（{len(rows)/len(pool):.0%}）：{futures[future]}')
                         output.dataframe(pd.DataFrame(rows))
                 output.empty()
                 st.session_state['batch_result']=(pool,pd.DataFrame(rows),histories,time.monotonic()-started,workers)

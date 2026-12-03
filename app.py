@@ -596,7 +596,6 @@ def time_axis(fig, bottom_axis=None):
 def chart(x,title):
     x=x.copy()
     x.loc[x.erp.isna(),['mean','std','z']]=np.nan
-    if x.erp.isna().any(): st.caption('ERP空白处表示缺少有效估值，不代表ERP不变。参考线仅在有ERP的日期显示。')
     if x.erp.notna().sum()==0: st.warning('当前显示区间没有有效ERP，请扩大时间范围。')
     f=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[.59,.41],vertical_spacing=.06)
     red='#a33d50'; blue='#739acb'
@@ -620,23 +619,17 @@ def chart(x,title):
     f.update_yaxes(fixedrange=True)
     time_axis(f, 'xaxis2')
     f.update_traces(xhoverformat='%Y/%-m/%-d'); f.update_layout(dragmode='pan',font=dict(size=16),legend=dict(font=dict(size=14)))
-    st.caption('拖动底部时间滑块可平移，拖动两端可缩放；上下图同步。使用 + / − 缩放，重置恢复全部时间范围。')
     st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage','toggleSpikelines','hoverClosestCartesian','hoverCompareCartesian']})
 def summary(x):
-    storage_note(x)
+    if '历史快照' in x.attrs.get('storage_status',''): storage_note(x)
     if '历史快照' in x.attrs.get('bond_storage_status',''): st.warning('国债使用历史快照，请核对共同数据日。')
     latest=x.close.dropna(); a=x.dropna(subset=['erp']).iloc[-1]; c=st.columns(4)
     c[3].metric('最新可用收盘价',f'{latest.iloc[-1]:,.2f}')
-    st.caption('股价截至 '+date_label(latest.index[-1])+'；ERP截至 '+date_label(a.name))
+    st.caption('数据日期：'+date_label(a.name) if latest.index[-1]==a.name else '股价：'+date_label(latest.index[-1])+'｜ERP：'+date_label(a.name))
     if latest.index[-1]>a.name:
         tail=x.loc[x.index>a.name]; raw=tail.get('pe_raw',tail.pe)
         st.warning(f'近期ERP缺失：{int(raw.isna().sum())}个价格日缺PE，{int(raw.le(0).sum())}日PE非正，{int(tail.bond.isna().sum())}日缺国债数据（可能重叠）。不能据此判断当前贵不贵。')
-    if x.attrs.get('valuation_attempts'):
-        with st.expander('估值来源获取情况'): st.write(x.attrs['valuation_attempts'])
     c[0].metric('ERP对应日价格',f'{a.close:,.2f}'); c[1].metric('ERP',f'{a.erp:.2f}%'); c[2].metric('历史分位',f'{a["rank"]:.1f}%' if pd.notna(a['rank']) else '样本不足')
-    st.caption(f"共同数据日：{date_label(a.name)}（股价、PE和国债都有数据的日期，不一定是最新股价）｜有效样本 {x.erp.count()}｜不含当日数据")
-    if 'prior_count' in x:
-        st.caption(f'此前有效样本：{int(a.prior_count)} / 252；估值覆盖：{date_label(x.erp.first_valid_index())} 至 {date_label(a.name)}；估值来源：{x.attrs.get("valuation_source","未知")}；价格口径：{x.attrs.get("adjust","未知")}')
     age=(pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-a.name).days
     if '历史快照' in x.attrs.get('storage_status','') or '历史快照' in x.attrs.get('bond_storage_status',''): st.warning('备用历史数据，暂停当前估值信号')
     elif age>7: st.warning('数据可能过期，暂停信号')
@@ -760,7 +753,8 @@ def multi_period_panel(x):
     else:
         above=sum(r['delta']>0 for r in eligible); below=sum(r['delta']<0 for r in eligible)
         st.write(f'🔍 **多周期解读：** {len(eligible)} 个可比较周期中，当前ERP高于 {above} 个均值、低于 {below} 个均值。'+('各周期均显示相对历史平均水平更高的估值吸引力。' if above==len(eligible) else '各周期均显示相对历史平均水平较低的估值吸引力。' if below==len(eligible) else '各周期估值中枢存在差异，需结合盈利和利率变化观察。'))
-    st.caption('60个样本起计算均值和分位，120个起计算标准差；不足252个仅供参考。覆盖仅检查历史起点，不保证交易日完整。周期重叠，不是独立信号；均值不保证回归。原走势图及回测仍采用原10年滚动口径。')
+    with st.expander('多周期计算说明'):
+        st.caption('60个样本起计算均值和分位，120个起计算标准差；不足252个仅供参考。覆盖仅检查历史起点，不保证交易日完整。周期重叠，不是独立信号；均值不保证回归。原走势图及回测仍采用原10年滚动口径。')
 
 @st.cache_data(ttl=900,show_spinner=False)
 def alternative_history(code):
@@ -832,7 +826,20 @@ def alternative_panel(code, x=None):
     st.caption('PB不适合净资产为负的公司；PS不能反映利润率。尚未核实最新财报，非正PE不等于已确认亏损。')
 
 def show(x,title,years):
-    summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')+'｜估值来源：'+x.attrs.get('valuation_source','未知')+'｜国债来源：'+x.attrs.get('bond_source','未知')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
+    summary(x)
+    chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
+    with st.expander('数据详情与图表说明'):
+        a=x.dropna(subset=['erp']).iloc[-1]
+        st.caption(f'共同数据日：{date_label(a.name)}｜有效样本 {x.erp.count()}｜不含当日数据')
+        st.caption('共同数据日是股价、PE和国债均可用于计算ERP的日期。')
+        if 'prior_count' in x:
+            st.caption(f'此前有效样本：{int(a.prior_count)} / 252；估值覆盖：{date_label(x.erp.first_valid_index())} 至 {date_label(a.name)}；价格口径：{x.attrs.get("adjust","未知")}')
+        st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知'))
+        st.caption('数据读取方式：'+x.attrs.get('storage_status','未知'))
+        st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')+'｜估值来源：'+x.attrs.get('valuation_source','未知')+'｜国债来源：'+x.attrs.get('bond_source','未知'))
+        if x.attrs.get('valuation_attempts'):
+            st.write('估值来源获取情况'); st.write(x.attrs['valuation_attempts'])
+        st.caption('ERP空白表示缺少有效估值，参考线仅在有ERP的日期显示。拖动底部滑块调整时间范围；使用 + / − 缩放，重置恢复全部范围。')
     try: multi_period_panel(x)
     except Exception: st.warning('多周期统计暂不可用，原始图表仍可查看。')
     try: insight_panel(x,title)
@@ -1460,7 +1467,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.8.3')
+st.markdown('### 股债性价比 ✨ V6.8.4')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1904,4 +1911,5 @@ def main():
     except Exception as e: st.error('数据获取或计算失败，没有使用模拟行情。'); st.code(str(e))
 main()
 st.caption('红色：机会观察区；蓝色：风险观察区。日频数据，不是买卖指令。')
-st.caption('来源：原始API直连及AKShare备用：中证指数、新浪、腾讯、东方财富、百度股市通、乐咕乐股及国债收益率。页面开启时每15分钟尝试刷新。滚动参考线仅使用此前10年数据，大盘至少252个有效样本；个股120至251个此前样本仅供参考，252个起才显示正式观察区。')
+with st.expander('数据来源与使用说明'):
+    st.caption('来源：原始API直连及AKShare备用：中证指数、新浪、腾讯、东方财富、百度股市通、乐咕乐股及国债收益率。页面开启时每15分钟尝试刷新。滚动参考线仅使用此前10年数据，大盘至少252个有效样本；个股120至251个此前样本仅供参考，252个起才显示正式观察区。')

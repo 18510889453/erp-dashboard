@@ -122,7 +122,7 @@ def direct_get(label,url,params=None,encoding=None):
         with lock: health[label]=('请求失败',round(time.monotonic()-start,2),pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S'))
         raise
 
-def em_pages(report,columns,datecol,filter_value=None):
+def em_pages(report,columns,datecol,filter_value=None,since=None):
     rows=[]; seen=set()
     for page in range(1,41):
         params=dict(reportName=report,columns=columns,pageNumber=page,pageSize=500,sortColumns=datecol,sortTypes=-1)
@@ -136,30 +136,30 @@ def em_pages(report,columns,datecol,filter_value=None):
         if signature in seen: raise ValueError('分页重复')
         seen.add(signature); rows.extend(data)
         if page>=int(result.get('pages') or 40) or len(data)<500: break
-        if min(str(r.get(datecol,''))[:10] for r in data)<='2013-01-01': break
+        if min(str(r.get(datecol,''))[:10] for r in data)<=(since or '2013-01-01'): break
     return pd.DataFrame(rows)
 
-def direct_bond():
-    x=clean(em_pages('RPTA_WEB_TREASURYYIELD','SOLAR_DATE,EMM00166466','SOLAR_DATE'),{'SOLAR_DATE':'date','EMM00166466':'bond'})
+def direct_bond(since=None):
+    x=clean(em_pages('RPTA_WEB_TREASURYYIELD','SOLAR_DATE,EMM00166466','SOLAR_DATE',since=since),{'SOLAR_DATE':'date','EMM00166466':'bond'})
     x=x[x.bond.between(-5,20)]; x.attrs['bond_source']='东方财富原始API'
     if x.empty: raise ValueError('无有效国债')
     return x
 
-def direct_pe(code):
-    raw=em_pages('RPT_VALUEANALYSIS_DET','SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,PE_TTM,PB_MRQ,CLOSE_PRICE','TRADE_DATE',f'(SECURITY_CODE="{code}")')
+def direct_pe(code,since=None):
+    raw=em_pages('RPT_VALUEANALYSIS_DET','SECURITY_CODE,SECURITY_NAME_ABBR,TRADE_DATE,PE_TTM,PB_MRQ,CLOSE_PRICE','TRADE_DATE',f'(SECURITY_CODE="{code}")',since=since)
     if not raw.SECURITY_CODE.astype(str).str.zfill(6).eq(code).all(): raise ValueError('股票身份不符')
     return clean(raw,{'TRADE_DATE':'date','PE_TTM':'pe'})
 
-def direct_index():
-    obj=direct_get('中证原始API','https://www.csindex.com.cn/csindex-home/perf/index-perf',dict(indexCode='000985',startDate=START,endDate=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')))
+def direct_index(since=None):
+    obj=direct_get('中证原始API','https://www.csindex.com.cn/csindex-home/perf/index-perf',dict(indexCode='000985',startDate=since.replace('-','') if since else START,endDate=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')))
     data=obj.get('data') if isinstance(obj,dict) else obj
     if isinstance(data,dict): data=data.get('data') or data.get('list')
     x=clean(pd.DataFrame(data),{'tradeDate':'date','peg':'pe'})
     if not x.pe.gt(0).any(): raise ValueError('无有效PE')
     return x
 
-def direct_sina(symbol):
-    data=direct_get('新浪日线','https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData',dict(symbol=symbol,scale=240,ma='no',datalen=4000))
+def direct_sina(symbol,count=4000):
+    data=direct_get('新浪日线','https://money.finance.sina.com.cn/quotes_service/api/json_v2.php/CN_MarketData.getKLineData',dict(symbol=symbol,scale=240,ma='no',datalen=count))
     return clean(pd.DataFrame(data),{'day':'date','close':'close'}).dropna(subset=['close'])
 
 def direct_qq_price(symbol,adjust):
@@ -287,7 +287,7 @@ def storage_note(x):
 
 def database_page():
     st.subheader('历史数据库')
-    st.caption('SQLite 本地历史快照；云服务器重启或重新部署可能丢失。不是永久云数据库。')
+    st.caption('SQLite 本地历史快照及原始数据缓存；原始接口默认回查30天，每7天完整复核。前后复权仍完整获取，避免复权基准变化。；云服务器重启或重新部署可能丢失。不是永久云数据库。')
     try:
         with closing(db_connect()) as con, con:
             rows=con.execute('SELECT key,last_day,samples,saved FROM history_v1 ORDER BY saved DESC').fetchall()
@@ -302,9 +302,36 @@ def database_page():
         else: st.info('首次查询大盘或个股后自动保存。')
     except Exception as e: st.warning('数据库不可用：'+str(e))
 
+def incremental_raw(key, fetch, datecol='date', full_days=7):
+    old=db_read('raw:'+key)
+    now=time.time()
+    if old and now-old[2]<900:
+        return old[0].copy()
+    full_at=float(old[0].attrs.get('full_at',0)) if old else 0
+    since=None
+    if old and now-full_at<full_days*86400:
+        since=(pd.Timestamp(old[3])-pd.Timedelta(days=30)).strftime('%Y-%m-%d')
+    fresh=fetch(since)
+    if fresh.empty: raise ValueError('增量接口无数据')
+    fresh=fresh.copy()
+    if since:
+        previous=old[0]
+        overlap=previous[datecol].isin(fresh[datecol])
+        if not overlap.any(): raise ValueError('增量数据无重叠，拒绝合并')
+        # Preserve missing historical dates; new observations replace matching dates.
+        attrs=dict(fresh.attrs)
+        fresh=pd.concat([previous,fresh],ignore_index=True).drop_duplicates(datecol,keep='last').sort_values(datecol)
+        fresh.attrs=attrs
+    fresh.attrs['full_at']=full_at if since else now
+    fresh.attrs['update_mode']='增量更新' if since else '完整更新'
+    last=pd.Timestamp(fresh[datecol].max()).strftime('%Y-%m-%d')
+    if old and (last<old[3] or len(fresh)<old[4]): raise ValueError('原始历史覆盖退化')
+    db_write('raw:'+key,fresh,last,len(fresh))
+    return fresh
+
 def bond_online():
     errors=[]
-    try: return direct_bond()
+    try: return incremental_raw("bond:em",direct_bond)
     except Exception as e: errors.append(str(e)[:100])
     for label,names,kwargs,mapping in [
         ('东方财富',['bond_zh_us_yield_em','bond_zh_us_rate'],{'start_date':START},{'日期':'date','中国国债收益率10年':'bond'}),
@@ -324,7 +351,7 @@ def index_data(code):
 def market_online():
 
     try:
-        price=direct_sina('sh000001'); price_source='新浪原始API'
+        price=incremental_raw('index:sina',lambda since:direct_sina('sh000001',max(60,(pd.Timestamp.now().normalize()-pd.Timestamp(since)).days+10) if since else 4000)); price_source='新浪原始API'
         if price.empty: raise ValueError('无日线')
     except Exception:
         try:
@@ -333,7 +360,7 @@ def market_online():
         except Exception:
             price=clean(ak.index_zh_daily_sina(symbol='sh000001'),{'date':'date','close':'close'}); price_source='AKShare新浪'
 
-    try: pe=direct_index(); valuation_source='中证原始API'
+    try: pe=incremental_raw("index:csindex",direct_index); valuation_source='中证原始API'
     except Exception: pe=clean(index_data('000985'),{'日期':'date','滚动市盈率':'pe'}); valuation_source='AKShare中证'
 
     b=bond()
@@ -341,7 +368,8 @@ def market_online():
     x=finish(combine(price,pe,b)); x.attrs.update(price_source=price_source,valuation_source=valuation_source); return x
 def finish(x,individual=False):
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
-    x=x.loc[(x.index<today)&(x.index>=pd.Timestamp('2013-01-01'))]
+    cutoff=today+pd.Timedelta(days=1) if pd.Timestamp.now(tz='Asia/Shanghai').hour>=20 else today
+    x=x.loc[(x.index<cutoff)&(x.index>=pd.Timestamp('2013-01-01'))]
     if not x.erp.notna().any(): raise ValueError('无有效同日估值数据')
     x=stock_bands(x) if individual else bands(x)
     x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')
@@ -365,7 +393,7 @@ def stock_price(code,adjust=""):
     end=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')
     errors=[]
     try:
-        p=direct_qq_price(symbol,adjust) if adjust else direct_sina(symbol)
+        p=direct_qq_price(symbol,adjust) if adjust else incremental_raw("price:sina:"+code,lambda since:direct_sina(symbol,max(60,(pd.Timestamp.now().normalize()-pd.Timestamp(since)).days+10) if since else 4000))
         if p.empty or not p.close.gt(0).all(): raise ValueError("无有效价格")
         return p,"腾讯原始API" if adjust else "新浪原始API"
     except Exception as e: errors.append(str(e)[:100])
@@ -388,7 +416,7 @@ def stock_price(code,adjust=""):
 
 @st.cache_data(ttl=3600,show_spinner=False)
 def valuation(code,label,day):
-    if label=='东方财富原始API': return direct_pe(code)
+    if label=='东方财富原始API': return incremental_raw('pe:em:'+code,lambda since:direct_pe(code,since))
     if label=='百度股市通':
         return clean(call_api(['stock_zh_valuation_baidu'],symbol=code,indicator='市盈率(TTM)',period='全部'),{'date':'date','value':'pe'})
     if label=='乐咕乐股':
@@ -524,57 +552,62 @@ import json
 from pathlib import Path
 import streamlit.components.v1 as components
 
+# Self-contained browser component: no extra GitHub folder required.
+import tempfile
+WATCH_HTML = r"""<!doctype html><html><body><script>
+const key='erp-watch-v58', cookieKey='erp_watch_v642';
+function send(type, extra={}){parent.postMessage({isStreamlitMessage:true,type,...extra},'*');}
+function stores(){let out=[];try{out.push(parent.localStorage)}catch(e){}try{out.push(window.localStorage)}catch(e){}return out;}
+function read(){for(const s of stores()){try{const v=s.getItem(key);if(v!==null)return JSON.parse(v)}catch(e){}}try{const c=document.cookie.split('; ').find(x=>x.startsWith(cookieKey+'='));if(c)return JSON.parse(decodeURIComponent(c.slice(cookieKey.length+1)))}catch(e){}return null;}
+function write(data){const raw=JSON.stringify(data);let ok=false;for(const s of stores()){try{s.setItem(key,raw);ok=s.getItem(key)===raw||ok}catch(e){}}if(!ok){try{const v=encodeURIComponent(raw);if(v.length<3700){document.cookie=cookieKey+'='+v+'; Max-Age=31536000; Path=/; SameSite=Lax; Secure';ok=document.cookie.split('; ').includes(cookieKey+'='+v)}}catch(e){}}return ok;}
+let last=null;
+window.addEventListener('message',e=>{if(e.source!==parent||e.data.type!=='streamlit:render')return;const a=e.data.args;let data=read(),ok=false;try{if(a.pending!=null){data=a.pending;ok=write(data)}else{ok=write(data===null?{}:data)}}catch(e){}const value={ok,data,ack:a.pending!=null?a.revision:null};const sig=JSON.stringify(value);if(sig!==last){last=sig;send('streamlit:setComponentValue',{value,dataType:'json'})}send('streamlit:setFrameHeight',{height:0});});
+send('streamlit:componentReady',{apiVersion:1});send('streamlit:setFrameHeight',{height:0});
+</script></body></html>"""
 storage_component=None
 try:
-    storage_path=Path(__file__).resolve().parent/'watch_storage'
-    if (storage_path/'index.html').is_file():
-        storage_component=components.declare_component('watch_storage',path=str(storage_path))
+    storage_path=Path(tempfile.gettempdir())/'erp_watch_v642'
+    storage_path.mkdir(parents=True,exist_ok=True)
+    (storage_path/'index.html').write_text(WATCH_HTML,encoding='utf-8')
+    storage_component=components.declare_component('erp_watch_v642',path=str(storage_path))
 except Exception:
     storage_component=None
+
 def normalize_watch(value):
     if not isinstance(value,dict): return {}
     return {str(c):str(g).strip()[:40] or '默认分组' for c,g in list(value.items())[:100] if re.fullmatch(r'\d{6}',str(c)) and isinstance(g,str)}
 
 def save_watch(data):
-    st.session_state['watch_data']=normalize_watch(data)
-    st.session_state['watch_pending']=st.session_state['watch_data'].copy()
+    data=normalize_watch(data)
+    st.session_state['watch_data']=data
+    st.session_state['watch_pending']=data.copy()
     st.session_state['watch_revision']=st.session_state.get('watch_revision',0)+1
-    st.query_params['watch']=','.join(st.session_state['watch_data'])
-
-def init_watch_fallback():
-    st.session_state.setdefault('watch_data',{c:'默认分组' for c in codes(st.query_params.get('watch',''))[:100]})
-    st.session_state['watch_provisional']=True
+    st.query_params['watch']=','.join(data)
 
 def init_watch():
-    pending=st.session_state.get('watch_pending')
-    revision=st.session_state.get('watch_revision',0)
+    ss=st.session_state
+    pending=ss.get('watch_pending')
+    revision=ss.get('watch_revision',0)
     reply=None
     if storage_component is not None:
-        try:
-            reply=storage_component(pending=pending,revision=revision,key='watch_storage',default=None)
-        except Exception:
-            reply={'ok':False}
-    else:
-        reply={'ok':False}
-    if not isinstance(reply,dict):
-        if 'watch_data' not in st.session_state:
-            st.caption('正在读取本机收藏…')
-        reply={'ok':False} if reply is not None else {'ok':True,'data':None}
-        if 'watch_data' not in st.session_state:
-            return init_watch_fallback()
-        return
-    if not reply.get('ok'):
-        st.warning('浏览器收藏存储不可用，请保存网址或导出备份。')
-    if 'watch_data' not in st.session_state or (st.session_state.pop('watch_provisional',False) and pending is None):
-        stored=reply.get('data') if reply.get('ok') else None
-        data=normalize_watch(stored) if stored is not None else {c:'默认分组' for c in codes(st.query_params.get('watch',''))[:100]}
-        # Explicit URL can import older favorites without deleting local ones.
+        try: reply=storage_component(pending=pending,revision=revision,key='watch_storage_v642',default=None)
+        except Exception: reply={'ok':False}
+    else: reply={'ok':False}
+    if 'watch_data' not in ss:
+        if reply is None:
+            st.caption('正在自动恢复自选股…')
+            if not st.button('暂时跳过恢复',key='watch_skip_restore'): st.stop()
+        stored=normalize_watch(reply.get('data')) if isinstance(reply,dict) else {}
         for c in codes(st.query_params.get('watch','')):
-            if len(data)<100: data.setdefault(c,'默认分组')
-        st.session_state['watch_data']=data
-        if reply.get('ok') and data!=stored: save_watch(data); st.rerun()
-    if pending is not None and reply.get('ack')==revision and reply.get('ok'):
-        st.session_state.pop('watch_pending',None)
+            if len(stored)<100: stored.setdefault(c,'默认分组')
+        ss['watch_data']=stored
+        if stored: save_watch(stored); st.rerun()
+    if isinstance(reply,dict):
+        ss['watch_storage_ok']=bool(reply.get('ok'))
+        if pending is not None and reply.get('ack')==revision:
+            if reply.get('ok'): ss.pop('watch_pending',None)
+    if pending is None and ss.get('watch_storage_ok') and ss.get('watch_data') and not st.query_params.get('watch'):
+        st.query_params['watch']=','.join(ss['watch_data'])
 
 def favorites():
     return list(st.session_state.get('watch_data',{}))
@@ -661,7 +694,9 @@ def alert_page(years):
 
 def watch_page(years):
     pool=favorites()
-    st.caption('浏览器存储可用时自动保存收藏；若不可用，请保存带收藏参数的网址并导出备份。关闭网页后不会后台运行。')
+    st.caption(f'已收藏 {len(pool)} 只股票 · '+('本机自动保存已启用' if st.session_state.get('watch_storage_ok') else '本次会话及当前网址已保存；本机存储尚未确认'))
+    if not st.session_state.get('watch_storage_ok'):
+        st.caption('若浏览器禁止存储，重新打开普通首页可能无法恢复收藏。可在下方备份。')
     data=st.session_state['watch_data']
     with st.expander('收藏管理与备份'):
         st.download_button('导出收藏备份',json.dumps(data,ensure_ascii=False,indent=2),'watchlist.json',mime='application/json')
@@ -792,7 +827,7 @@ def compare_page(years):
 
 
 init_watch()
-st.markdown('### 股债性价比 V6.3.1')
+st.markdown('### 股债性价比 V6.4.2')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
@@ -1051,7 +1086,7 @@ def screen_page(years):
     code=st.selectbox('选择股票查看走势',result['代码'].tolist(),format_func=lambda c:f'{names[c]} ({c})',key='screen_detail')
     favorite_button(code,'screen_favorite'); show(histories[code],names[code],years)
 
-st.caption('V6.4 · 历史数据库增强版')
+st.caption('V6.4.2 · 自选股自动保存增强版')
 mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测','全市场选股','估值预警','数据源状态','历史数据库'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
 if st.button('立即刷新'):

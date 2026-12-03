@@ -206,7 +206,7 @@ def api_health():
 def direct_get(label,url,params=None,encoding=None):
     start=time.monotonic(); health,lock=api_health()
     try:
-        r=requests.get(url,params=params,headers={'User-Agent':'Mozilla/5.0','Referer': 'https://www.csindex.com.cn/' if 'csindex.com.cn' in url else 'https://finance.qq.com/' if 'gtimg' in url or 'qq.com' in url else 'https://finance.sina.com.cn/' if 'sina' in url else 'https://data.eastmoney.com/'},timeout=(5,15))
+        r=requests.get(url,params=params,headers={'User-Agent':'Mozilla/5.0','Referer': 'https://www.csindex.com.cn/' if 'csindex.com.cn' in url else 'https://finance.qq.com/' if 'gtimg' in url or 'qq.com' in url else 'https://finance.sina.com.cn/' if 'sina' in url else 'https://data.eastmoney.com/'},timeout=(3,8))
         r.raise_for_status()
         result=r.content.decode(encoding,errors='replace') if encoding else r.json()
         with lock: health[label]=('HTTP响应成功',round(time.monotonic()-start,2),pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S'))
@@ -538,36 +538,40 @@ def valuation(code,label,day):
         return clean(call_api(['stock_a_indicator_lg','stock_a_valuation_lg'],symbol=code),{'trade_date':'date','pe_ttm':'pe'})
     return clean(call_api(['stock_value_em'],symbol=code),{'数据日期':'date','PE(TTM)':'pe'})
 
-def stock_online(code,adjust="",_shared_bond=None):
-
-    report_stage(10, "获取个股价格")
-    p,source=stock_price(code,adjust)
-    try:
-
-        candidates=[]
-        errors=[]
-        day=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y-%m-%d')
-        report_stage(20, "获取国债收益率")
-        shared_bond=bond() if _shared_bond is None else _shared_bond
-        for i,label in enumerate(['东方财富原始API','百度股市通','东方财富估值','乐咕乐股']):
-            report_stage(30+i*13, f'估值来源 {i+1}/4：{label}（获取数据）')
-            try:
-                pe=valuation(code,label,day)
-                trial=finish(combine(p,pe,shared_bond),individual=True)
-                candidates.append((trial,label))
-            except Exception as e: errors.append(label+': '+str(e)[:100])
-        if not candidates: raise ValueError('；'.join(errors))
-
-        report_stage(85, "选择最新有效估值来源")
-        x,label=max(candidates,key=lambda t:(t[0].erp.last_valid_index(),t[0].erp.count()))
-        x.attrs['valuation_source']=label
-        x.attrs['valuation_attempts']='；'.join(f'{name}: ERP截至 {date_label(t.erp.last_valid_index())}' for t,name in candidates)+('；失败：'+'；'.join(errors) if errors else '')
-        x.attrs['adjust']=adjust or '不复权'
-    except Exception as e:
-        raise RuntimeError('股价已获取（'+source+'），但估值或国债数据失败：'+str(e)) from e
-    x.attrs['price_source']=source
-    x.attrs['stock_code']=code
-    x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')
+def stock_online(code,adjust="",_shared_bond=None,deep=False):
+    report_stage(10, "获取个股价格及国债")
+    if _shared_bond is None:
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            pf=executor.submit(stock_price,code,adjust); bf=executor.submit(bond)
+            p,source=pf.result(); shared_bond=bf.result()
+    else:
+        p,source=stock_price(code,adjust); shared_bond=_shared_bond
+    candidates=[]; errors=[]
+    day=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y-%m-%d')
+    now=pd.Timestamp.now(tz='Asia/Shanghai'); cutoff=now.tz_localize(None).normalize()+pd.Timedelta(days=int(now.hour>=20))
+    labels=['东方财富原始API','百度股市通','东方财富估值','乐咕乐股']
+    preferences,lock=source_preferences()
+    with lock: preferred=preferences.get('valuation:'+code)
+    labels.sort(key=lambda label:label!=preferred)
+    for i,label in enumerate(labels):
+        report_stage(30+i*13,f'估值来源 {i+1}/4：{label}')
+        try:
+            pe=valuation(code,label,day)
+            trial=combine(p,pe,shared_bond)
+            trial=trial.loc[(trial.index<cutoff)&(trial.index>=pd.Timestamp('2013-01-01'))]
+            valid=trial.erp.dropna()
+            if valid.empty: raise ValueError('无有效同日估值数据')
+            candidates.append((trial,label))
+            # Fast path requires current aligned data and substantial historical coverage.
+            if not deep and valid.index[-1]==trial.close.last_valid_index() and (cutoff-valid.index[-1]).days<=7 and len(valid)>=253 and len(valid)/len(trial)>=.9:
+                break
+        except Exception as e: errors.append(label+': '+str(e)[:100])
+    if not candidates: raise RuntimeError('股价已获取，但估值失败：'+'；'.join(errors))
+    report_stage(85,'计算历史ERP及分位')
+    trial,label=max(candidates,key=lambda t:(t[0].erp.last_valid_index(),t[0].erp.count()))
+    x=finish(trial,individual=True)
+    with lock: preferences['valuation:'+code]=label
+    x.attrs.update(valuation_source=label,valuation_attempts='；'.join(f'{name}: ERP截至 {date_label(t.erp.last_valid_index())}' for t,name in candidates)+('；失败：'+'；'.join(errors) if errors else ''),adjust=adjust or '不复权',price_source=source,stock_code=code)
     return x
 def bond():
     return snapshot('bond:10Y',bond_online,3600,'bond')
@@ -575,8 +579,8 @@ def bond():
 def market():
     return snapshot('market:000985',market_online)
 
-def stock(code,adjust="",_shared_bond=None):
-    return snapshot('stock:v682:'+code+':'+(adjust or 'raw'),lambda:stock_online(code,adjust,_shared_bond))
+def stock(code,adjust="",_shared_bond=None,deep=False):
+    return snapshot('stock:v682:'+code+':'+(adjust or 'raw')+(':deep' if deep else ''),lambda:stock_online(code,adjust,_shared_bond,deep))
 
 def date_label(value):
     d=pd.Timestamp(value)
@@ -848,8 +852,8 @@ def show(x,title,years):
         code=x.attrs['stock_code']
         score_panel(x,code)
         last=x.erp.last_valid_index()
-        if last is None or last<x.close.last_valid_index(): alternative_panel(code,x)
-        elif st.checkbox('查看PB / PS替代估值',key='alt_toggle_'+code): alternative_panel(code,x)
+        if last is None or last<x.close.last_valid_index(): st.caption('ERP日期较旧，可手动查看PB / PS替代估值。')
+        if st.checkbox('查看PB / PS替代估值',key='alt_toggle_'+code): alternative_panel(code,x)
     with st.expander('导出数据'):
         export_buttons(x,'data',True)
 def market_dashboard(x):
@@ -1015,7 +1019,8 @@ def score_panel(x,code):
         v=x[col].where(np.isfinite(x[col])); v=v.where(v>0) if metric!='ERP' else v
         v=v.dropna(); v=v.loc[v.index<today]
         if len(v)<253 or (today-v.index[-1]).days>7: continue
-        r=rank(v,252).iloc[-1]
+        prior=v.iloc[:-1]; prior=prior.loc[prior.index>=v.index[-1]-pd.Timedelta(days=3652)]
+        r=100*(prior<=v.iloc[-1]).mean() if len(prior)>=252 else np.nan
         if pd.notna(r): scores[metric]=score_percentile(r,metric); values[metric]=f'历史分位 {r:.1f}% · {date_label(v.index[-1])}'
     p=x.close.dropna(); p=p.loc[p.index<today]
     if len(p)>=120 and (today-p.index[-1]).days<=7:
@@ -1477,8 +1482,14 @@ def watch_page(years):
     data=st.session_state['watch_data']
     if not pool:
         st.info('暂无自选股，请从个股或批量查询添加。'); return
-    saved=monitor_data(pool)
-    names,_=stock_names(); table=saved[2].copy(); histories=saved[3]
+    refresh=st.button('更新全部自选行情',key='watch_fetch_all')
+    saved=st.session_state.get('watch_result')
+    if refresh: saved=monitor_data(pool,True)
+    if saved is None or saved[0]!=pool:
+        saved=(pool,'尚未查询',pd.DataFrame({'代码':pool,'状态':'待查询'}),{},0)
+    names=dict(FALLBACK_NAMES)
+    if st.checkbox('加载完整股票名称库',key='watch_load_names'): names,_=stock_names()
+    table=saved[2].copy(); histories=saved[3]
     table.insert(0,'名称',table['代码'].map(names).fillna(table['代码']))
     table['分组']=table['代码'].map(data)
     with st.expander('分组与排序'):
@@ -1506,7 +1517,12 @@ def watch_page(years):
         updated=data.copy(); updated[code]=new_group.strip() or '默认分组'; save_watch(updated); st.rerun()
     favorite_button(code,'watch_remove')
     if code in histories: show(histories[code],names.get(code,code),years)
-    else: st.warning('该股票本次未获取有效行情，可手动刷新。')
+    else:
+        if st.button('查询当前股票',key='watch_fetch_'+code):
+            try: st.session_state['watch_single_'+code]=with_progress(lambda:stock(code))
+            except Exception as e: st.warning(str(e))
+        single=st.session_state.get('watch_single_'+code)
+        if single is not None: show(single,names.get(code,code),years)
 
 def compare_page(years):
     st.subheader('多股票估值对比')
@@ -1611,7 +1627,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.0.2')
+st.markdown('### 股债性价比 ✨ V7.0.3')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1912,11 +1928,11 @@ with st.container(key='jelly_primary'):
                     with col: nav_button(option,'nav_child_'+str(children.index(option)),child_key,option==mode)
         for i in range(0,len(after),3): compact_row(after[i:i+3])
 red_divider()
-years=st.session_state.get('chart_years',0)
+years=st.session_state.get('chart_years',3)
 if mode not in NAV['系统工具']:
     range_col, refresh_col=st.columns([3,2])
     with range_col:
-        years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部历史' if n==0 else f'近{n}年',key='chart_years',label_visibility='collapsed')
+        years=st.selectbox('时间范围',[0,1,3,5,10],index=2,format_func=lambda n:'全部历史' if n==0 else f'近{n}年',key='chart_years',label_visibility='collapsed')
     with refresh_col:
         refresh_all=st.button('🔄 立即刷新',use_container_width=True)
 else:
@@ -1926,6 +1942,8 @@ if refresh_all:
     st.cache_data.clear()
     st.session_state.pop('batch_result',None)
     st.session_state.pop('watch_result',None)
+    for k in list(st.session_state):
+        if k.startswith('watch_single_'): st.session_state.pop(k,None)
     st.session_state.pop('compare_result',None)
     st.session_state.pop('bt_data',None)
     st.session_state.pop('screen_result',None)
@@ -1958,13 +1976,14 @@ def main():
                     code=st.selectbox('选择股票',matches[:100],index=None,placeholder='请选择要查询的股票',format_func=lambda c:f'{names[c]} ({c})',key='single_match_'+query) or ''
                 else: st.info('未找到匹配股票，请尝试其他名称或六位代码。')
             adjust=st.selectbox('价格口径',['','qfq','hfq'],format_func=lambda v:{'':'不复权','qfq':'前复权','hfq':'后复权'}[v])
+            deep=st.radio('查询模式',['极速','深度'],horizontal=True,key='single_query_mode')=='深度'
             if code and codes(code)==[code]:
                 try:
-                    x=with_progress(lambda:stock(code,adjust))
+                    x=with_progress(lambda:stock(code,adjust,deep=deep))
                 except Exception as e:
                     st.warning('ERP暂不可用：'+str(e)[:180])
                     favorite_button(code,'single_favorite')
-                    alternative_panel(code)
+                    if st.checkbox('查看PB / PS替代估值',key='failed_alt_'+code): alternative_panel(code)
                 else:
                     favorite_button(code,'single_favorite')
                     show(x,code,years)

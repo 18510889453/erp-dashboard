@@ -648,9 +648,14 @@ def valuation_insight(x):
     v=x.dropna(subset=['erp']); a=v.iloc[-1]
     state=quality_status(x)
     age=(pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-a.name).days
-    if state in ('历史快照',) or age>7 or pd.isna(a['rank']) or a.get('prior_count',252)<252 or pd.isna(a.z):
-        return {'blocked':True,'reason':f'{state}；数据时效、历史样本或统计条件不足，暂不生成估值倾向。'}
-    rank_value=float(a['rank']); z=float(a.z)
+    prior=v.loc[(v.index>=a.name-pd.Timedelta(days=3652))&(v.index<a.name),'erp']
+    n=len(prior)
+    if n<60: return {'blocked':True,'reason':f'只有 {n} 个此前有效记录，至少需要60个。'}
+    rank_value=float((prior<=a.erp).mean()*100)
+    sd=prior.std() if n>=120 else np.nan
+    z=float((a.erp-prior.mean())/sd) if np.isfinite(sd) and sd>0 else np.nan
+    historical=age>15 or state=='历史快照' or x.close.last_valid_index()>a.name
+    tier='完整分析' if n>=252 else '参考分析' if n>=120 else '初步分析'
     p=x.loc[:a.name]; close=p.close
     ret={n:float(close.iloc[-1]/close.iloc[-n-1]-1) for n in (20,60,250) if len(close)>n and np.isfinite(close.iloc[-n-1]) and close.iloc[-n-1]>0}
     trend='价格趋势样本不足' if 60 not in ret else ('近60个价格记录仍在下跌' if ret[60]<0 else '近60个价格记录上涨' if ret[60]>0 else '近60个价格记录持平')
@@ -671,7 +676,7 @@ def valuation_insight(x):
     for n in (20,60,120,250):
         r=event_samples(p,mask,n,cost=.001,independent=True)
         s=event_stats(r); stats.append({'持有期（价格记录）':n,**s})
-    return dict(blocked=False,view=view,advice=advice,trend=trend,ret=ret,change=change,stats=stats,bucket=f'{lo}–{hi}%',state=state,date=a.name,rank=rank_value,z=z,erp=float(a.erp))
+    return dict(blocked=False,n=n,tier=tier,historical=historical,age=age,view=view,advice=advice,trend=trend,ret=ret,change=change,stats=stats,bucket=f'{lo}–{hi}%',state=state,date=a.name,rank=rank_value,z=z,erp=float(a.erp))
 
 def insight_panel(x,title):
     st.markdown('#### 🧠 智能估值分析（大白话版）')
@@ -681,28 +686,31 @@ def insight_panel(x,title):
         st.caption(d['reason']); return
     a=x.dropna(subset=['erp']).iloc[-1]
     r=d['rank']; z=d['z']
-    view='比过去大部分时候便宜' if z>=1 and r>=80 else '比过去大部分时候贵' if z<=-1 and r<=20 else '暂时没有明显的偏贵或偏便宜信号'
-    st.write('**💰 现在贵不贵？** '+view+'（只和自身历史比较）。')
+    view='比过去大部分时候便宜' if r>=80 else '比过去大部分时候贵' if r<=20 else '处于历史中间水平'
+    st.caption(f"{d['tier']} · {d['n']} 个此前有效记录")
+    if d['historical']: st.warning('以下仅为历史分析，不能判断今天贵不贵。')
+    elif d['age']>7: st.warning('数据已有滞后，请留意日期。')
+    st.write(('**💰 当时贵不贵？** ' if d['historical'] else '**💰 最近有效日贵不贵？** ')+view+'（只和自身历史比较）。')
     st.write(f'**📊 和过去比怎么样？** ERP超过或等于过去约 {r:.1f}% 的有效记录。这个数字不是上涨概率。')
-    st.write('**📈 最近价格怎么走？** '+('近60个价格记录累计'+('上涨' if d['ret'][60]>0 else '下跌' if d['ret'][60]<0 else '持平')+f' {abs(d["ret"][60]):.1%}。' if 60 in d['ret'] else '记录不足，暂时无法判断。'))
+    st.write('**📈 ERP对应日前价格怎么走？** '+('近60个价格记录累计'+('上涨' if d['ret'][60]>0 else '下跌' if d['ret'][60]<0 else '持平')+f' {abs(d["ret"][60]):.1%}。' if 60 in d['ret'] else '记录不足，暂时无法判断。'))
     if d['change'] is not None:
         e,b,day=d['change']; delta=e+b
-        st.write('**🔄 最近估值变化？** '+('相对国债更有吸引力' if delta>1e-8 else '相对国债吸引力下降' if delta< -1e-8 else '基本没变')+f'（相比 {date_label(day)}）。')
+        st.write('**🔄 当时估值变化？** '+('相对国债更有吸引力' if delta>1e-8 else '相对国债吸引力下降' if delta< -1e-8 else '基本没变')+f'（相比 {date_label(day)}）。')
     st.write('**🎯 不同估值对应多少钱？**')
-    if 'prior_count' in x and x.attrs.get('adjust')=='不复权' and np.isfinite(a.close) and a.close>0 and np.isfinite(a.pe) and a.pe>0 and np.isfinite(a['mean']) and np.isfinite(a['std']) and a['std']>0:
+    if d['n']>=120 and 'prior_count' in x and x.attrs.get('adjust')=='不复权' and np.isfinite(a.close) and a.close>0 and np.isfinite(a.pe) and a.pe>0 and np.isfinite(a['mean']) and np.isfinite(a['std']) and a['std']>0:
         eps=a.close/a.pe
         rows=[]
         for label,k in [('明显偏便宜',2),('偏便宜',1),('历史平均水平',0),('偏贵',-1),('明显偏贵',-2)]:
             target=a['mean']+k*a['std']; denom=target+a.bond
             rows.append({'估值水平':label,'参考价格':f'{eps*100/denom:.2f} 元' if np.isfinite(denom) and denom>0 else '无法计算'})
         st.dataframe(pd.DataFrame(rows),hide_index=True,use_container_width=True)
-        st.caption('假设每股盈利和国债利率不变；按共同数据日的不复权价格与PE推算。不是目标价、支撑位或买卖点。')
+        st.caption(('历史参考价格，非当前价格。' if d['historical'] else '')+'假设每股盈利和国债利率不变；按共同数据日的不复权价格与PE推算。不是目标价、支撑位或买卖点。')
     else: st.caption('仅在个股不复权价格及有效估值数据齐全时计算；大盘不反推点位。')
     st.write('**⚠️ 需要注意什么？** '+('ERP为负，股票盈利收益率低于国债收益率；即使比过去便宜，也不代表绝对便宜。' if d['erp']<0 else '比过去便宜也可能继续跌；比过去贵也可能继续涨。')+' 还要看公司盈利、现金流和负债，本软件暂未核实这些基本面。')
     st.caption('分析截至 '+date_label(d['date'])+'｜'+d['state'])
     if d['state']=='部分验证': st.caption('部分数据尚未由其他来源独立确认。')
     with st.expander('🔎 专业指标与计算细节'):
-        st.write(f"ERP {d['erp']:.2f}% · 历史分位 {r:.1f}% · {z:+.2f}σ")
+        st.write(f"ERP {d['erp']:.2f}% · 历史分位 {r:.1f}% · {z:+.2f}σ（不足120个样本时不计算）")
         if d['change'] is not None:
             st.write(f'ERP变化 {e+b:+.2f} 个百分点；盈利收益率贡献 {e:+.2f}，国债收益率贡献 {b:+.2f}。')
         st.caption('未验证财报披露时点、盈利质量及完整交易日历；价格收益不等于含股息总收益。大盘估值与价格采用不同指数口径。')
@@ -725,10 +733,10 @@ def multi_period_stats(x):
         start=day-pd.DateOffset(years=years) if years else None
         h=prior.loc[prior.index>=start] if years else prior
         n=len(h); full=not years or (n>0 and prior.index.min()<=start+pd.Timedelta(days=7))
-        mean=float(h.mean()) if n>=252 else np.nan
-        sd=float(h.std(ddof=1)) if n>=252 else np.nan
+        mean=float(h.mean()) if n>=60 else np.nan
+        sd=float(h.std(ddof=1)) if n>=120 else np.nan
         z=(current-mean)/sd if np.isfinite(sd) and sd>0 else np.nan
-        rows.append(dict(period=f'近{years}年' if years else '全部可用历史',n=n,start=h.index.min() if n else None,end=h.index.max() if n else None,mean=mean,sd=sd,delta=current-mean,rank=float((h<=current).mean()*100) if n>=252 else np.nan,z=z,full=full))
+        rows.append(dict(period=f'近{years}年' if years else '全部可用历史',n=n,start=h.index.min() if n else None,end=h.index.max() if n else None,mean=mean,sd=sd,delta=current-mean,rank=float((h<=current).mean()*100) if n>=60 else np.nan,z=z,full=full))
     return rows
 
 def multi_period_panel(x):
@@ -752,7 +760,7 @@ def multi_period_panel(x):
     else:
         above=sum(r['delta']>0 for r in eligible); below=sum(r['delta']<0 for r in eligible)
         st.write(f'🔍 **多周期解读：** {len(eligible)} 个可比较周期中，当前ERP高于 {above} 个均值、低于 {below} 个均值。'+('各周期均显示相对历史平均水平更高的估值吸引力。' if above==len(eligible) else '各周期均显示相对历史平均水平较低的估值吸引力。' if below==len(eligible) else '各周期估值中枢存在差异，需结合盈利和利率变化观察。'))
-    st.caption('至少252个此前有效样本才计算；标准差为样本标准差。覆盖仅检查历史起点，不保证交易日完整。周期重叠，不是独立信号；均值不保证回归。原走势图及回测仍采用原10年滚动口径。')
+    st.caption('60个样本起计算均值和分位，120个起计算标准差；不足252个仅供参考。覆盖仅检查历史起点，不保证交易日完整。周期重叠，不是独立信号；均值不保证回归。原走势图及回测仍采用原10年滚动口径。')
 
 @st.cache_data(ttl=900,show_spinner=False)
 def alternative_history(code):
@@ -781,8 +789,8 @@ def alternative_stats(v):
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
     v=v.loc[v.index<today]
     if not v.notna().any(): return v,None
-    r=v.rolling('3652D',min_periods=252,closed='left')
-    frame=pd.DataFrame({'value':v,'mean':r.mean(),'std':r.std(),'rank':rank(v,252)})
+    r=v.rolling('3652D',min_periods=60,closed='left')
+    frame=pd.DataFrame({'value':v,'mean':r.mean(),'std':v.rolling('3652D',min_periods=120,closed='left').std(),'rank':rank(v,60),'count':r.count()})
     frame.loc[v.isna(),['mean','std','rank']]=np.nan
     return frame,frame.loc[v.last_valid_index()]
 
@@ -808,9 +816,11 @@ def alternative_panel(code, x=None):
         c=st.columns(2); c[0].metric('最近有效估值',f'{a.value:.2f} 倍'); c[1].metric('历史分位',f'{a["rank"]:.1f}%' if pd.notna(a['rank']) else '样本不足')
         st.caption('数据截至 '+date_label(a.name)+'｜'+sources[key]+'｜分位越低，相对自身历史越便宜。')
         latest=frame.index[-1]
-        if (today-a.name).days>7 or latest>a.name or (x is not None and x.close.last_valid_index()>a.name): st.warning('估值不是最新有效日期，不能判断现在贵不贵。')
-        elif pd.isna(a['rank']): st.info('此前有效记录不足252个，暂不判断贵不贵。')
-        else: st.write('和自己过去相比：'+('比较便宜' if a['rank']<=20 else '比较贵' if a['rank']>=80 else '处于中间水平')+'。这不是买卖信号。')
+        historical=(today-a.name).days>15 or latest>a.name or (x is not None and x.close.last_valid_index()>a.name)
+        if historical: st.warning('以下仅为历史估值，不能判断今天贵不贵。')
+        elif (today-a.name).days>7: st.warning('数据已有滞后。')
+        if pd.isna(a['rank']): st.info('此前有效记录不足60个，暂不判断贵不贵。')
+        else: st.write(('历史分析：' if historical else '最近有效日分析：')+('初步参考；' if a['count']<120 else '参考分析；' if a['count']<252 else '完整分析；')+'和自己过去相比：'+('比较便宜' if a['rank']<=20 else '比较贵' if a['rank']>=80 else '处于中间水平')+'。这不是买卖信号。')
         f=go.Figure(); f.add_scatter(x=frame.index,y=frame.value,name=key,line=dict(color='#a33d50',width=2),connectgaps=False)
         f.add_scatter(x=frame.index,y=frame['mean'],name='历史均值',line=dict(color='#A66B08',width=3),connectgaps=False)
         for k in (-2,-1,1,2): f.add_scatter(x=frame.index,y=(frame['mean']+k*frame['std']).where(lambda z:z>0),name=f'均值{k:+d}σ',line=dict(color='#C94A56' if k<0 else '#356BA8',dash='dash'),connectgaps=False)
@@ -1450,7 +1460,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.8.2')
+st.markdown('### 股债性价比 ✨ V6.8.3')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)

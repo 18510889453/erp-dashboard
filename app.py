@@ -122,7 +122,7 @@ def combine(price,pe,bond,pb=None):
     for n in [20,60,120,250]: x[f'MA{n}']=x.close.rolling(n).mean()
     return x
 
-QUALITY_VERSION=1
+QUALITY_VERSION=2
 
 def quality_check(x):
     v=x.dropna(subset=['erp']); a=v.iloc[-1]
@@ -131,10 +131,10 @@ def quality_check(x):
     if not np.allclose((1/v.pe-v.bond/100)*100,v.erp,rtol=0,atol=1e-8): raise ValueError('ERP复算不一致')
     prior=v.loc[(v.index>=a.name-pd.Timedelta(days=3652))&(v.index<a.name),'erp']
     if pd.notna(a['rank']) and (not len(prior) or not np.isclose(a['rank'],100*(prior<=a.erp).mean(),atol=1e-8)): raise ValueError('最新历史分位复算不一致')
-    # Bands use an open left boundary, unlike percentile windows.
-    bp=prior[prior.index>a.name-pd.Timedelta(days=3652)]
+    # pandas closed='left' includes the left endpoint and excludes today.
+    bp=prior
     for col,expected in [('mean',bp.mean()),('std',bp.std())]:
-        if pd.notna(a[col]) and not np.isclose(a[col],expected,atol=1e-8): raise ValueError('最新均值或标准差复算不一致')
+        if pd.notna(a[col]) and not np.isclose(a[col],expected,atol=1e-8): raise ValueError(f'统计复算不一致：{col}，计算值={a[col]:.10g}，复算值={expected:.10g}，差值={a[col]-expected:.10g}，样本={len(bp)}')
     notes=[]
     coverage=len(v)/len(x)
     if coverage<.9: notes.append('价格日期中的有效ERP覆盖不足90%（非交易日历覆盖率）')
@@ -500,6 +500,9 @@ def finish(x,individual=False):
     cutoff=today+pd.Timedelta(days=1) if pd.Timestamp.now(tz='Asia/Shanghai').hour>=20 else today
     x=x.loc[(x.index<cutoff)&(x.index>=pd.Timestamp('2013-01-01'))]
     if not x.erp.notna().any(): raise ValueError('无有效同日估值数据')
+    # Recompute ranks after the same date cutoff used by bands and quality checks.
+    x=x.copy(); x['rank']=rank(x.erp); x['pe_rank']=rank(x.pe)
+    if 'pb' in x: x['pb_rank']=rank(x.pb.where(x.pb>0))
     x=stock_bands(x) if individual else bands(x)
     x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')
     return quality_check(x)
@@ -1209,7 +1212,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.7.2')
+st.markdown('### 股债性价比 ✨ V6.7.3')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)

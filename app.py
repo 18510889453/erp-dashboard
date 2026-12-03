@@ -1090,9 +1090,13 @@ def compare_page(years):
         change_favorites(add=list(histories)); st.rerun()
 
 
+def red_divider():
+    st.markdown('<hr aria-hidden="true" style="border:0;height:1px;background:#e76b70;margin:0.25rem 0;opacity:0.8;">', unsafe_allow_html=True)
+
 account_panel()
 init_watch()
-st.markdown('### 股债性价比 ✨ V6.6.4')
+red_divider()
+st.markdown('### 股债性价比 ✨ V6.6.5')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1376,6 +1380,7 @@ if primary in ('大盘','我的自选'):
     mode=primary
 else:
     mode=jelly_nav(NAV[primary],'nav_v654_'+{'股票选择':'stock','研究与筛选':'research','系统工具':'tools'}[primary],NAV[primary][0],'jelly_secondary')
+red_divider()
 years=st.session_state.get('chart_years',0)
 if mode not in NAV['系统工具']:
     range_col, refresh_col=st.columns([3,2])
@@ -1393,6 +1398,7 @@ if refresh_all:
     st.session_state.pop('compare_result',None)
     st.session_state.pop('bt_data',None)
     st.session_state.pop('screen_result',None)
+red_divider()
 @st.fragment(run_every='15m')
 def main():
     try:

@@ -419,15 +419,81 @@ def watch_page(years):
     if code in histories: show(histories[code],names.get(code,code),years)
     else: st.warning('该股票本次未获取有效行情，可手动刷新。')
 
+def compare_page(years):
+    st.subheader('多股票估值对比')
+    chosen=st.multiselect('从自选股导入',favorites(),max_selections=10,key='compare_favorites')
+    entered=st.text_area('或输入六位股票代码（合计最多10只）',key='compare_codes')
+    pool=list(dict.fromkeys(chosen+codes(entered)))
+    if len(pool)>10: st.warning('最多对比10只股票'); return
+    if st.button('开始对比',key='compare_run') and pool:
+        shared=bond(); histories={}; errors={}; progress=st.progress(0)
+        def fetch(c):
+            try: return c,stock(c,'qfq',_shared_bond=shared),None
+            except Exception as e: return c,None,str(e)[:150]
+        with ThreadPoolExecutor(max_workers=min(5,len(pool))) as ex:
+            for i,f in enumerate(as_completed([ex.submit(fetch,c) for c in pool]),1):
+                c,x,e=f.result()
+                if x is not None: histories[c]=x
+                else: errors[c]=e
+                progress.progress(i/len(pool),text=f'已完成 {i}/{len(pool)}')
+        st.session_state['compare_result']=(pool,histories,errors)
+    saved=st.session_state.get('compare_result')
+    if not saved or saved[0]!=pool: return
+    histories=saved[1]
+    for c,e in saved[2].items(): st.warning(f'{c}：{e}')
+    if not histories: return
+    names,_=stock_names()
+    labels={c:f'{names.get(c,c)} ({c})' for c in histories}
+    common=pd.concat([x.erp.rename(c) for c,x in histories.items()],axis=1).dropna()
+    if common.empty: st.warning('没有共同有效ERP日期，无法进行同日排名'); return
+    end=common.index.max(); start=end-pd.DateOffset(years=years) if years else common.index.min()
+    rows=[]
+    for c,x in histories.items():
+        a=x.loc[end]; rows.append({'股票':labels[c],'ERP (%)':a.erp,'历史分位 (%)':a['rank'] if a.get('prior_count',0)>=252 else np.nan,'此前样本':a.get('prior_count',0)})
+    table=pd.DataFrame(rows)
+    order=st.selectbox('排名依据',['ERP (%)','历史分位 (%)'],key='compare_order')
+    st.caption('共同估值日期：'+date_label(end)+'；不足252个此前样本不参与正式分位排名。')
+    st.dataframe(table.sort_values(order,ascending=False,na_position='last'),hide_index=True)
+    metric=st.radio('对比指标',['ERP走势','历史分位走势','股价相对涨跌幅'],horizontal=True,key='compare_metric')
+    f=go.Figure(); series={}
+    if metric=='股价相对涨跌幅':
+        prices=pd.concat([x.close.rename(c) for c,x in histories.items()],axis=1).loc[start:end].dropna()
+        if prices.empty: st.warning('所选区间没有共同股价日期'); return
+        prices=prices.loc[(prices>0).all(axis=1)]
+        if prices.empty: st.warning('没有有效共同价格'); return
+        series={c:(prices[c]/prices[c].iloc[0]-1)*100 for c in prices}
+        st.caption('前复权价格；共同起点 '+date_label(prices.index[0])+'；不代表含股息总回报。')
+    else:
+        for c,x in histories.items():
+            s=x.erp if metric=='ERP走势' else x['rank'].where(x['prior_count']>=252)
+            series[c]=s.loc[start:end]
+    for c,s in series.items(): f.add_trace(go.Scatter(x=s.index,y=s,name=labels[c],connectgaps=False))
+    if metric=='历史分位走势':
+        f.add_hrect(y0=80,y1=100,fillcolor='#a33d50',opacity=.10,line_width=0,layer='below')
+        f.add_hrect(y0=0,y1=20,fillcolor='#739acb',opacity=.12,line_width=0,layer='below')
+        f.update_yaxes(range=[0,100]); st.caption('80–100与0–20分位为辅助观察带，并非原有标准差信号。')
+    f.update_layout(template='plotly_white',height=480,dragmode='pan',hovermode='x unified',font=dict(size=16),legend=dict(orientation='h',y=-.2),margin=dict(l=10,r=10,t=10,b=50))
+    f.update_yaxes(fixedrange=True,title_text=metric+' (%)')
+    f.update_xaxes(type='date',fixedrange=False,hoverformat='%Y/%-m/%-d',tickformat='%-m/%-d',tickformatstops=[dict(dtickrange=[None,'M1'],value='%-m/%-d'),dict(dtickrange=['M1','M12'],value='%Y/%-m'),dict(dtickrange=['M12',None],value='%Y')])
+    f.update_traces(xhoverformat='%Y/%-m/%-d')
+    st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage']})
+    export=pd.concat([s.rename(labels[c]) for c,s in series.items()],axis=1)
+    export.index=export.index.map(date_label)
+    st.download_button('导出对比走势 CSV',export.to_csv().encode('utf-8-sig'),'comparison.csv')
+    if st.button('收藏全部成功股票',key='compare_save'):
+        change_favorites(add=list(histories)); st.rerun()
+
+
 init_watch()
-st.markdown('### 股债性价比 V5.9')
+st.markdown('### 股债性价比 V6.0')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
-mode=st.radio('功能',['大盘','个股','批量导入','我的自选','历史回测'],horizontal=True,label_visibility='collapsed')
+mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
 if st.button('立即刷新'):
     st.cache_data.clear()
     st.session_state.pop('batch_result',None)
     st.session_state.pop('watch_result',None)
+    st.session_state.pop('compare_result',None)
 @st.fragment(run_every='15m')
 def main():
     try:
@@ -507,6 +573,8 @@ def main():
                     favorite_button(code,'batch_favorite')
                     show(histories[code],names.get(code,code),years)
 
+        elif mode=='估值对比':
+            compare_page(years)
         elif mode=='我的自选':
             watch_page(years)
         else:

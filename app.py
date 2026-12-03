@@ -99,6 +99,8 @@ html, body, [data-testid="stAppViewContainer"] {font-size:18px;}
 [data-testid="stMetricValue"] {font-size:2rem !important;}
 [data-testid="stRadio"] label {font-size:18px !important;}
 .block-container {padding-top:2rem; padding-bottom:2rem;}
+[data-testid="stVerticalBlock"] {gap:0.65rem;}
+
 </style>""", unsafe_allow_html=True)
 START='20130101'
 
@@ -619,11 +621,6 @@ def account_panel():
         st.warning('云端连接未配置或格式不正确，暂用本机收藏。')
         return
     if 'cloud_auth' in ss:
-        st.caption('已登录：'+ss['cloud_auth']['email'])
-        if st.button('退出账号',key='cloud_logout'):
-            try: cloud_request('/auth/v1/logout','POST',token=cloud_token())
-            except Exception: pass
-            ss.clear(); st.query_params.clear(); st.rerun()
         if 'cloud_loaded' not in ss:
             try:
                 ss['watch_data']=cloud_load(); ss['cloud_loaded']=True
@@ -631,9 +628,15 @@ def account_panel():
                 st.error('云端收藏读取失败，未覆盖任何数据。请重试或退出后重新登录。')
                 if st.button('重试云端读取'): st.rerun()
                 st.stop()
-        if st.button('同步其他设备的收藏',key='cloud_reload'):
-            try: ss['watch_data']=cloud_load(); ss.pop('watch_result',None); st.rerun()
-            except Exception: st.error('同步失败，保留当前收藏。')
+        with st.expander('账号管理 · 已登录'):
+            st.caption(ss['cloud_auth']['email'])
+            if st.button('退出账号',key='cloud_logout'):
+                try: cloud_request('/auth/v1/logout','POST',token=cloud_token())
+                except Exception: pass
+                ss.clear(); st.query_params.clear(); st.rerun()
+            if st.button('同步其他设备的收藏',key='cloud_reload'):
+                try: ss['watch_data']=cloud_load(); ss.pop('watch_result',None); st.rerun()
+                except Exception: st.error('同步失败，保留当前收藏。')
         return
     with st.expander('账号登录 / 注册',expanded=not ss.get('guest_mode',False)):
         action=st.radio('操作',['登录','注册'],horizontal=True,key='cloud_action')
@@ -798,13 +801,13 @@ def watch_page(years):
             except Exception: st.error('备份格式无效')
     if not pool:
         st.info('暂无自选股，请从个股或批量查询添加。'); return
-    refresh=st.button('刷新自选行情',key='watch_refresh')
-    saved=monitor_data(pool,refresh)
+    saved=monitor_data(pool)
     names,_=stock_names(); table=saved[2].copy(); histories=saved[3]
     table.insert(0,'名称',table['代码'].map(names).fillna(table['代码']))
     table['分组']=table['代码'].map(data)
-    group=st.selectbox('查看分组',['全部分组']+sorted(set(data.values())),key='watch_group')
-    order=st.selectbox('自选排序',['收藏顺序','ERP','历史分位','ERP日变化','分位日变化'],key='watch_order')
+    with st.expander('分组与排序'):
+        group=st.selectbox('查看分组',['全部分组']+sorted(set(data.values())),key='watch_group')
+        order=st.selectbox('自选排序',['收藏顺序','ERP','历史分位','ERP日变化','分位日变化'],key='watch_order')
     if order in table: table=table.sort_values(order,ascending=False,na_position='last')
     else: table=table.set_index('代码').reindex(pool).reset_index()
     if group!='全部分组': table=table[table['分组']==group]
@@ -916,8 +919,7 @@ def compare_page(years):
 
 account_panel()
 init_watch()
-st.markdown('### 股债性价比 V6.5')
-st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
+st.markdown('### 股债性价比 V6.5.1')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1175,10 +1177,22 @@ def screen_page(years):
     code=st.selectbox('选择股票查看走势',result['代码'].tolist(),format_func=lambda c:f'{names[c]} ({c})',key='screen_detail')
     favorite_button(code,'screen_favorite'); show(histories[code],names[code],years)
 
-st.caption('V6.5 · 账号登录与云端收藏')
-mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测','全市场选股','估值预警','数据源状态','历史数据库'],horizontal=True,label_visibility='collapsed')
-years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
-if st.button('立即刷新'):
+NAV = {'行情与自选':['大盘','个股','我的自选','批量导入'], '研究与筛选':['估值对比','历史回测','全市场选股','估值预警'], '系统工具':['数据源状态','历史数据库']}
+nav_left, nav_right = st.columns(2)
+with nav_left:
+    category=st.selectbox('功能分类',list(NAV),key='nav_category',label_visibility='collapsed')
+with nav_right:
+    mode=st.selectbox('功能页面',NAV[category],key='nav_page_'+category,label_visibility='collapsed')
+years=st.session_state.get('chart_years',0)
+if mode not in NAV['系统工具']:
+    range_col, refresh_col=st.columns([3,2])
+    with range_col:
+        years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部历史' if n==0 else f'近{n}年',key='chart_years',label_visibility='collapsed')
+    with refresh_col:
+        refresh_all=st.button('立即刷新',use_container_width=True)
+else:
+    refresh_all=st.button('立即刷新',use_container_width=True)
+if refresh_all:
     db_expire()
     st.cache_data.clear()
     st.session_state.pop('batch_result',None)
@@ -1289,4 +1303,5 @@ def main():
             research_page(years)
     except Exception as e: st.error('数据获取或计算失败，没有使用模拟行情。'); st.code(str(e))
 main()
+st.caption('红色：机会观察区；蓝色：风险观察区。日频数据，不是买卖指令。')
 st.caption('来源：原始API直连及AKShare备用：中证指数、新浪、腾讯、东方财富、百度股市通、乐咕乐股及国债收益率。页面开启时每15分钟尝试刷新。滚动参考线仅使用此前10年数据，大盘至少252个有效样本；个股120至251个此前样本仅供参考，252个起才显示正式观察区。')

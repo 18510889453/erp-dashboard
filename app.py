@@ -247,13 +247,73 @@ def with_progress(fetch):
         bar.empty()
         raise
 
-st.markdown('### 股债性价比 V5.6')
+def favorites():
+    return codes(st.query_params.get('watch',''))
+
+def change_favorites(add=(),remove=()):
+    current=[c for c in favorites() if c not in remove]
+    current=list(dict.fromkeys(current+list(add)))
+    if len(current)>100:
+        st.warning('自选最多100只'); return
+    st.query_params['watch']=','.join(current)
+    st.session_state.pop('watch_result',None)
+
+def favorite_button(code,key):
+    exists=code in favorites()
+    if st.button('★ 取消收藏' if exists else '☆ 收藏当前股票',key=key):
+        change_favorites(remove=[code] if exists else [],add=[] if exists else [code])
+        st.rerun()
+
+def watch_page(years):
+    pool=favorites()
+    st.caption('收藏保存在当前网址中，请收藏或保存更新后的网址。页面打开时每日尝试更新；关闭网页后不会后台运行。')
+    if not pool:
+        st.info('暂无自选股，请从个股或批量查询添加。'); return
+    day=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d')
+    saved=st.session_state.get('watch_result')
+    refresh=st.button('刷新自选行情',key='watch_refresh')
+    if refresh or saved is None or saved[0]!=pool or saved[1]!=day:
+        progress=st.progress(0,text='准备更新自选股')
+        shared=bond(); histories={}; rows=[]
+        def fetch(c):
+            try:
+                x=stock(c,_shared_bond=shared); a=x.dropna(subset=['erp']).iloc[-1]
+                return c,x,{'代码':c,'ERP':a.erp,'历史分位':a['rank'],'日期':date_label(a.name),'状态':'成功'}
+            except Exception as e:
+                return c,None,{'代码':c,'状态':str(e)[:120]}
+        with ThreadPoolExecutor(max_workers=min(5,len(pool))) as executor:
+            for i,f in enumerate(as_completed([executor.submit(fetch,c) for c in pool]),1):
+                c,x,row=f.result(); rows.append(row)
+                if x is not None: histories[c]=x
+                progress.progress(i/len(pool),text=f'已完成 {i}/{len(pool)}')
+        saved=(pool,day,pd.DataFrame(rows),histories)
+        st.session_state['watch_result']=saved
+    names,_=stock_names(); table=saved[2].copy(); histories=saved[3]
+    table.insert(0,'名称',table['代码'].map(names).fillna(table['代码']))
+    order=st.selectbox('自选排序',['收藏顺序','ERP','历史分位'],key='watch_order')
+    if order in table: table=table.sort_values(order,ascending=False,na_position='last')
+    else: table=table.set_index('代码').reindex(pool).reset_index()
+    table=table.reset_index(drop=True)
+    display=table[[c for c in ['名称','ERP','历史分位','代码','日期','状态'] if c in table]].copy()
+    for col in ['ERP','历史分位']:
+        if col in display: display[col]=display[col].map(lambda v:f'{v:.2f}%' if pd.notna(v) else '—')
+    st.caption(f'本次查询日期：{saved[1]}｜成功 {len(histories)}/{len(pool)}')
+    event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='watch_table_'+order+'_'+','.join(pool))
+    fallback=st.selectbox('选择自选股票',pool,format_func=lambda c:f'{names.get(c,c)} {c}',key='watch_detail')
+    selected=event.selection.rows
+    code=table.iloc[selected[0]]['代码'] if selected and selected[0]<len(table) else fallback
+    favorite_button(code,'watch_remove')
+    if code in histories: show(histories[code],names.get(code,code),years)
+    else: st.warning('该股票本次未获取有效行情，可手动刷新。')
+
+st.markdown('### 股债性价比 V5.7')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
-mode=st.radio('功能',['大盘','个股','批量导入','历史回测'],horizontal=True,label_visibility='collapsed')
+mode=st.radio('功能',['大盘','个股','批量导入','我的自选','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
 if st.button('立即刷新'):
     st.cache_data.clear()
     st.session_state.pop('batch_result',None)
+    st.session_state.pop('watch_result',None)
 @st.fragment(run_every='15m')
 def main():
     try:
@@ -263,7 +323,10 @@ def main():
         elif mode=='个股':
             code=st.text_input('输入六位股票代码',max_chars=6)
             adjust=st.selectbox('价格口径',['','qfq','hfq'],format_func=lambda v:{'':'不复权','qfq':'前复权','hfq':'后复权'}[v])
-            if code and codes(code)==[code]: show(with_progress(lambda:stock(code,adjust)),code,years)
+            if code and codes(code)==[code]:
+                x=with_progress(lambda:stock(code,adjust))
+                favorite_button(code,'single_favorite')
+                show(x,code,years)
             elif code: st.warning('请输入六位数字')
         elif mode=='批量导入':
             text=st.text_area('粘贴股票代码（每批最多20只）'); file=st.file_uploader('或上传 CSV、TXT、XLSX',type=['csv','txt','xlsx'])
@@ -315,6 +378,8 @@ def main():
                 event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='batch_table_'+order+'_'+','.join(pool))
                 st.download_button('导出结果',table.to_csv(index=False).encode('utf-8-sig'),'pool.csv')
                 if histories:
+                    if st.button('★ 收藏全部查询成功的股票',key='batch_favorite_all'):
+                        change_favorites(add=list(histories)); st.rerun()
                     options=[c for c in table['代码'] if c in histories]
                     selected=event.selection.rows
                     chosen=table.iloc[selected[0]]['代码'] if selected and selected[0]<len(table) else None
@@ -322,8 +387,11 @@ def main():
                     fallback=st.selectbox('或选择股票查看图表',options,format_func=lambda c:f'{names.get(c,c)} {c}' if c in names else c,key='batch_detail_'+','.join(pool))
                     code=chosen or fallback
                     st.markdown('#### '+names.get(code,code)+' · '+code if code in names else '#### '+code)
+                    favorite_button(code,'batch_favorite')
                     show(histories[code],names.get(code,code),years)
 
+        elif mode=='我的自选':
+            watch_page(years)
         else:
             cost=st.number_input('单边成本（%）',0.,2.,.1)/100; x=with_progress(market); r=band_backtest(x,cost)
             if years: r=r.loc[r.index>=x.index.max()-pd.DateOffset(years=years)]

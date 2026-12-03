@@ -81,14 +81,14 @@ def index_data(code):
     if raw.empty or not raw['指数代码'].astype(str).str.zfill(6).eq(code).all(): raise ValueError('指数身份无法核验')
     return raw
 @st.cache_data(ttl=900,show_spinner=False)
-def market(_notify=None):
-    if _notify: _notify(15,'获取指数行情')
+def market():
+
     price=clean(ak.index_zh_daily_sina(symbol='sh000001'),{'date':'date','close':'close'})
-    if _notify: _notify(40,'获取指数估值')
+
     pe=clean(index_data('000985'),{'日期':'date','滚动市盈率':'pe'})
-    if _notify: _notify(65,'获取国债收益率')
+
     b=bond()
-    if _notify: _notify(85,'计算ERP及参考线')
+
     return finish(combine(price,pe,b))
 def finish(x,individual=False):
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
@@ -126,11 +126,11 @@ def stock_price(code,adjust=""):
     raise RuntimeError('行情接口均失败：'+'；'.join(errors))
 
 @st.cache_data(ttl=900,show_spinner=False)
-def stock(code,adjust="",_shared_bond=None,_notify=None):
-    if _notify: _notify(15,"获取股票行情")
+def stock(code,adjust="",_shared_bond=None):
+
     p,source=stock_price(code,adjust)
     try:
-        if _notify: _notify(40,"获取历史估值及国债数据")
+
         candidates=[]
         errors=[]
         for label,fetch,mapping in [
@@ -142,7 +142,7 @@ def stock(code,adjust="",_shared_bond=None,_notify=None):
                 candidates.append((trial,label))
             except Exception as e: errors.append(label+': '+str(e)[:100])
         if not candidates: raise ValueError('；'.join(errors))
-        if _notify: _notify(85,"选择有效估值并整理结果")
+
         x,label=max(candidates,key=lambda t:(t[0].erp.last_valid_index(),t[0].erp.count()))
         x.attrs['valuation_source']=label
         x.attrs['adjust']=adjust or '不复权'
@@ -194,14 +194,15 @@ def show(x,title,years):
 def with_progress(fetch):
     bar=st.progress(0,text='准备查询（可能使用缓存）')
     try:
-        result=fetch(lambda n,msg:bar.progress(n,text=msg+'（阶段进度）'))
+        bar.progress(15,text='正在获取行情、估值并计算（可能使用缓存）')
+        result=fetch()
         bar.progress(100,text='查询完成')
         return result
     except Exception:
         bar.empty()
         raise
 
-st.markdown('### 股债性价比 V5.5')
+st.markdown('### 股债性价比 V5.5.1')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 mode=st.radio('功能',['大盘','个股','批量导入','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
@@ -213,11 +214,11 @@ def main():
     try:
         if mode=='大盘':
             st.caption('中证全指盈利收益率（100/PE-TTM）－中国10年期国债收益率；对照上证指数')
-            show(with_progress(lambda notify:market(_notify=notify)),'上证指数',years)
+            show(with_progress(market),'上证指数',years)
         elif mode=='个股':
             code=st.text_input('输入六位股票代码',max_chars=6)
             adjust=st.selectbox('价格口径',['','qfq','hfq'],format_func=lambda v:{'':'不复权','qfq':'前复权','hfq':'后复权'}[v])
-            if code and codes(code)==[code]: show(with_progress(lambda notify:stock(code,adjust,_notify=notify)),code,years)
+            if code and codes(code)==[code]: show(with_progress(lambda:stock(code,adjust)),code,years)
             elif code: st.warning('请输入六位数字')
         elif mode=='批量导入':
             text=st.text_area('粘贴股票代码（每批最多20只）'); file=st.file_uploader('或上传 CSV、TXT、XLSX',type=['csv','txt','xlsx'])
@@ -275,7 +276,7 @@ def main():
                     show(histories[code],names.get(code,code),years)
 
         else:
-            cost=st.number_input('单边成本（%）',0.,2.,.1)/100; x=with_progress(lambda notify:market(_notify=notify)); r=band_backtest(x,cost)
+            cost=st.number_input('单边成本（%）',0.,2.,.1)/100; x=with_progress(market); r=band_backtest(x,cost)
             if years: r=r.loc[r.index>=x.index.max()-pd.DateOffset(years=years)]
             if len(r)<30: st.warning('样本不足'); return
             st.caption('按标准差五档模拟权益权重20/35/50/65/80%；次日收盘调仓；现金零收益；指数不含股息。')

@@ -1,3 +1,4 @@
+import time
 import pandas as pd
 import streamlit as st
 import akshare as ak
@@ -23,12 +24,47 @@ def finish(x):
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
     x=x.loc[(x.index<today)&(x.index>=pd.Timestamp('2013-01-01'))]
     if not x.erp.notna().any(): raise ValueError('无有效同日估值数据')
-    return bands(x)
+    x=bands(x)
+    x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y-%m-%d %H:%M:%S')
+    return x
+def call_api(names, **kwargs):
+    for name in names:
+        fn=getattr(ak,name,None)
+        if callable(fn):
+            for attempt in range(2):
+                try:
+                    return fn(**kwargs)
+                except Exception:
+                    if attempt == 0: time.sleep(1)
+                    else: raise
+    raise RuntimeError('当前 AKShare 版本缺少接口：'+str(names))
+
+def stock_price(code):
+    symbol=('sh' if code.startswith('6') else 'sz' if code.startswith(('0','3')) else 'bj')+code
+    end=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')
+    errors=[]
+    for source,names,kwargs,mapping in [
+        ('东方财富',['stock_zh_a_hist_em','stock_zh_a_hist'],dict(symbol=code,period='daily',start_date=START,end_date=end,adjust='qfq'),{'日期':'date','收盘':'close'}),
+        ('新浪',['stock_zh_a_daily_sina','stock_zh_a_daily'],dict(symbol=symbol,start_date=START,end_date=end,adjust='qfq'),{'date':'date','close':'close'}),
+        ('腾讯',['stock_zh_a_hist_tx'],dict(symbol=symbol,start_date=START,end_date=end,adjust='qfq'),{'date':'date','close':'close'})]:
+        try:
+            p=clean(call_api(names,**kwargs),mapping).dropna(subset=['close'])
+            if p.empty: raise ValueError('无行情')
+            return p,source
+        except Exception as e: errors.append(source+': '+str(e)[:120])
+    raise RuntimeError('行情接口均失败：'+'；'.join(errors))
+
 @st.cache_data(ttl=900,show_spinner=False)
 def stock(code):
-    p=clean(ak.stock_zh_a_hist_em(symbol=code,period='daily',start_date=START,end_date=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d'),adjust='qfq'),{'日期':'date','收盘':'close'})
-    pe=clean(ak.stock_zh_valuation_baidu(symbol=code,indicator='市盈率(TTM)',period='全部'),{'date':'date','value':'pe'})
-    return finish(combine(p,pe,bond()))
+    p,source=stock_price(code)
+    try:
+        pe=clean(call_api(['stock_zh_valuation_baidu'],symbol=code,indicator='市盈率(TTM)',period='全部'),{'date':'date','value':'pe'})
+        x=finish(combine(p,pe,bond()))
+    except Exception as e:
+        raise RuntimeError('股价已获取（'+source+'），但估值或国债数据失败：'+str(e)) from e
+    x.attrs['price_source']=source
+    x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y-%m-%d %H:%M:%S')
+    return x
 def chart(x,title):
     f=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[.59,.41],vertical_spacing=.06)
     red='#a33d50'; blue='#739acb'
@@ -58,9 +94,10 @@ def summary(x):
     elif pd.isna(a.z): st.info('历史样本不足，暂无信号')
     else: st.info('机会观察区' if a.z>=1 else '风险观察区' if a.z<=-1 else '正常估值区')
 def show(x,title,years):
-    summary(x); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
-    st.download_button('导出数据',x.to_csv().encode('utf-8-sig'),'data.csv')
-st.title('股债性价比（ERP）与上证指数走势对照')
+    summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
+    with st.expander('导出数据'):
+        st.download_button('下载 CSV',x.to_csv().encode('utf-8-sig'),'data.csv')
+st.markdown('### 股债性价比 V4')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 mode=st.radio('功能',['大盘','个股','批量导入','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')

@@ -3,6 +3,6 @@ test_delay (test_engine.Test.test_delay) ... ok
 test_math (test_engine.Test.test_math) ... ok
 
 ----------------------------------------------------------------------
-Ran 3 tests in 0.013s
+Ran 3 tests in 0.027s
 
 OK

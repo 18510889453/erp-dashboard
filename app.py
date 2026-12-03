@@ -1,3 +1,4 @@
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
 import pandas as pd
 import streamlit as st
@@ -58,11 +59,7 @@ def stock_bands(x):
     x=bands(x,120)
     r=x.erp.rolling('3652D',min_periods=1,closed='left')
     x['prior_count']=r.count().fillna(0).astype(int)
-    x['rank']=np.nan
-    for i,(d,v) in enumerate(x.erp.items()):
-        if pd.notna(v) and x.prior_count.iloc[i]>=120:
-            h=x.erp.loc[(x.index>=d-pd.Timedelta(days=3652))&(x.index<d)].dropna()
-            x.loc[d,'rank']=100*(h<=v).mean()
+    x['rank']=x.erp.rolling('3652D',min_periods=121,closed='both').apply(lambda a: 100*(np.sum(a[np.isfinite(a)]<=a[-1])-1)/(np.isfinite(a).sum()-1) if np.isfinite(a[-1]) else np.nan,raw=True)
     return x
 
 st.set_page_config(page_title='股债性价比',layout='wide')
@@ -116,7 +113,7 @@ def stock_price(code,adjust=""):
     raise RuntimeError('行情接口均失败：'+'；'.join(errors))
 
 @st.cache_data(ttl=900,show_spinner=False)
-def stock(code,adjust=""):
+def stock(code,adjust="",_shared_bond=None):
     p,source=stock_price(code,adjust)
     try:
         candidates=[]
@@ -126,7 +123,7 @@ def stock(code,adjust=""):
             ('东方财富估值',lambda: call_api(['stock_value_em'],symbol=code),{'数据日期':'date','PE(TTM)':'pe'})]:
             try:
                 pe=clean(fetch(),mapping)
-                trial=finish(combine(p,pe,bond()),individual=True)
+                trial=finish(combine(p,pe,bond() if _shared_bond is None else _shared_bond),individual=True)
                 candidates.append((trial,label))
             except Exception as e: errors.append(label+': '+str(e)[:100])
         if not candidates: raise ValueError('；'.join(errors))
@@ -174,11 +171,13 @@ def show(x,title,years):
     summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
     with st.expander('导出数据'):
         st.download_button('下载 CSV',x.to_csv().encode('utf-8-sig'),'data.csv')
-st.markdown('### 股债性价比 V5.2')
+st.markdown('### 股债性价比 V5.3')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 mode=st.radio('功能',['大盘','个股','批量导入','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
-if st.button('立即刷新'): st.cache_data.clear()
+if st.button('立即刷新'):
+    st.cache_data.clear()
+    st.session_state.pop('batch_result',None)
 @st.fragment(run_every='15m')
 def main():
     try:
@@ -195,14 +194,33 @@ def main():
             if file: text+='\n'+(pd.read_excel(file,dtype=str,header=None).fillna('').to_csv(index=False,header=False) if file.name.endswith('.xlsx') else file.getvalue().decode('utf-8-sig'))
             pool=codes(text)
             if len(pool)>20: st.warning('请分批导入'); return
-            if st.button('开始查询'): st.session_state['pool']=pool
-            if pool and st.session_state.get('pool')==pool:
+            if st.button('开始查询') and pool:
+                shared=bond()
                 rows=[]
-                for code in pool:
+                progress=st.progress(0,text='开始查询')
+                output=st.empty()
+                def fetch_one(code):
                     try:
-                        a=stock(code).dropna(subset=['erp']).iloc[-1]; rows.append({'代码':code,'日期':str(a.name.date()),'ERP':a.erp,'历史分位':a['rank'],'状态':'历史数据'})
-                    except Exception as e: rows.append({'代码':code,'状态':str(e)[:150]})
-                table=pd.DataFrame(rows); st.dataframe(table); st.download_button('导出结果',table.to_csv(index=False).encode('utf-8-sig'),'pool.csv')
+                        x=stock(code,_shared_bond=shared)
+                        a=x.dropna(subset=['erp']).iloc[-1]
+                        return {'代码':code,'日期':str(a.name.date()),'ERP':a.erp,'历史分位':a['rank'],'状态':'历史数据'}
+                    except Exception as e:
+                        return {'代码':code,'状态':str(e)[:150]}
+                with ThreadPoolExecutor(max_workers=3) as executor:
+                    futures={executor.submit(fetch_one,c):c for c in pool}
+                    for future in as_completed(futures):
+                        rows.append(future.result())
+                        progress.progress(len(rows)/len(pool),text=f'已完成 {len(rows)}/{len(pool)}：{futures[future]}')
+                        output.dataframe(pd.DataFrame(rows))
+                output.empty()
+                st.session_state['batch_result']=(pool,pd.DataFrame(rows))
+            saved=st.session_state.get('batch_result')
+            if saved is not None and saved[0]==pool:
+                table=saved[1]
+                order=st.selectbox('排序',['原完成顺序','ERP','历史分位'])
+                if order in table.columns: table=table.sort_values(order,ascending=False,na_position='last')
+                st.dataframe(table)
+                st.download_button('导出结果',table.to_csv(index=False).encode('utf-8-sig'),'pool.csv')
         else:
             cost=st.number_input('单边成本（%）',0.,2.,.1)/100; x=market(); r=band_backtest(x,cost)
             if years: r=r.loc[r.index>=x.index.max()-pd.DateOffset(years=years)]

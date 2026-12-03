@@ -1017,10 +1017,113 @@ def score_percentile(value,metric):
     if not np.isfinite(value) or not 0<=value<=100: return None
     if metric=='ERP': return next(s for t,s in [(90,10),(80,9),(70,8),(50,6),(30,4),(10,2),(0,0)] if value>=t)
     return {'PE':[5,4,3,2,1,0],'PB':[4,3,2.5,1.5,.5,0],'PS':[3,2.5,2,1,.5,0]}[metric][next(i for i,t in enumerate([10,30,50,70,90,100]) if value<=t)]
+FIN_FIELDS={'收入':['TOTALOPERATEREVE','营业总收入','营业收入'],'归母利润':['PARENTNETPROFIT','归属于母公司股东的净利润','归母净利润'],'扣非利润':['KCFJCXSYJLR','扣除非经常性损益后的净利润'],'收入同比':['TOTALOPERATEREVETZ','营业总收入同比增长率(%)','营业收入同比增长率(%)'],'利润同比':['PARENTNETPROFITTZ','归属净利润同比增长率(%)'],'ROE':['ROEJQ','加权净资产收益率(%)','加权净资产收益率'],'毛利率':['XSMLL','销售毛利率(%)','销售毛利率'],'负债率':['ZCFZL','资产负债率(%)','资产负债率'],'流动比率':['LD','流动比率'],'速动比率':['SD','速动比率'],'经营现金流':['NETCASH_OPERATE','经营活动产生的现金流量净额'],'合并净利润':['NETPROFIT','净利润'],'净资产':['TOTAL_EQUITY','所有者权益合计'],'商誉':['GOODWILL','商誉'],'披露日期':['NOTICE_DATE','公告日期','披露日期']}
+def finance_normalize(raw):
+    d=next((c for c in ['REPORT_DATE','报告期','报告日期','日期','报告时间'] if c in raw),None)
+    if d is None: raise ValueError('缺少报告期字段')
+    out=pd.DataFrame(index=pd.to_datetime(raw[d].astype(str),errors='coerce').dt.normalize().to_numpy())
+    for k,aliases in FIN_FIELDS.items():
+        c=next((a for a in aliases if a in raw),None)
+        if c is not None:
+            out[k]=(pd.to_datetime(raw[c],errors='coerce') if k=='披露日期' else pd.to_numeric(raw[c].astype(str).str.replace(',','',regex=False).str.rstrip('%'),errors='coerce')).to_numpy()
+    today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
+    out=out.loc[out.index.notna() & (out.index<=today)]
+    if '披露日期' in out: out=out.loc[out['披露日期'].isna() | (out['披露日期']<=today)]
+    out=out.sort_index(); out=out.loc[~out.index.duplicated(keep='last')]
+    if out.empty or not any(k in out and out[k].notna().any() for k in FIN_FIELDS if k!='披露日期'): raise ValueError('无可识别财务指标')
+    return out
+
+@st.cache_data(ttl=86400,show_spinner=False)
+def finance_fetch(code,full=False):
+    symbol=('SH' if code.startswith('6') else 'BJ' if code.startswith(('4','8','92')) else 'SZ')+code
+    attempts=[]; frames=[]
+    sources=[('东方财富指标','stock_financial_analysis_indicator_em',dict(symbol=symbol,indicator='按报告期')),('同花顺摘要','stock_financial_abstract_ths',dict(symbol=code,indicator='按报告期')),('新浪指标','stock_financial_analysis_indicator',dict(symbol=code,start_year=str(pd.Timestamp.now().year-11)))]
+    if full: sources += [('东方财富利润表','stock_profit_sheet_by_report_em',dict(symbol=symbol)),('东方财富资产负债表','stock_balance_sheet_by_report_em',dict(symbol=symbol)),('东方财富现金流量表','stock_cash_flow_sheet_by_report_em',dict(symbol=symbol))]
+    for i,(name,api,kw) in enumerate(sources):
+        if i in (1,2) and frames and not full:
+            f=frames[0][1]
+            if len(f.columns)>=5 and (pd.Timestamp.now().normalize()-f.index[-1]).days<=190: break
+        report_stage(int(90*i/len(sources)),name)
+        try:
+            f=finance_normalize(getattr(ak,api)(**kw)); frames.append((name,f)); attempts.append(name+'：成功')
+        except Exception as e: attempts.append(name+'：'+str(e)[:100])
+    if not frames: raise ValueError('；'.join(attempts))
+    # Keep each provider's report intact; do not mix different providers in ratios.
+    name,f=max(frames,key=lambda pair:(pair[1].index.max(),len(pair[1].columns)))
+    if full:
+        em=[(n,z) for n,z in frames if n.startswith('东方财富')]
+        if em:
+            name,f=em[0]; f=f.copy()
+            for n,z in em[1:]: f=f.combine_first(z)
+            name='东方财富（指标及可用报表）'
+    f.attrs.update(storage_status=name,attempts=attempts); return f
+
+def finance_scores(f,ordinary=False):
+    scores={}; values={}; risks=[]
+    if f.empty: return scores,values,risks
+    a=f.iloc[-1]; annual=f.loc[(f.index.month==12)&(f.index.day==31)]
+    def num(row,k):
+        v=row.get(k,np.nan); return float(v) if pd.notna(v) and np.isfinite(v) else np.nan
+    def put(k,v,s,desc):
+        if np.isfinite(v): scores[k]=s; values[k]=desc
+    def tier(v,thresholds): return next((s for t,s in thresholds if v>=t),0)
+    today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
+    if (today-a.name).days>190: return scores,values,['最新财报较旧，暂不计分']
+    r=num(a,'收入同比'); p=num(a,'归母利润'); g=num(a,'利润同比')
+    put('收入增长',r,tier(r,[(20,6),(10,5),(5,4),(0,3),(-9.999999,1)]),f'营收同比 {r:.2f}%')
+    if p<0: put('利润增长',p,0,'本期归母利润为负'); risks.append('本期归母净利润为负')
+    prev=f.loc[f.index==a.name-pd.DateOffset(years=1)]
+    if p>0 and not prev.empty and num(prev.iloc[-1],'归母利润')>0:
+        g=100*(p/num(prev.iloc[-1],'归母利润')-1); put('利润增长',g,tier(g,[(30,6),(15,5),(5,4),(0,3),(-19.999999,1)]),f'归母利润同比 {g:.2f}%')
+    if not annual.empty:
+        b=annual.iloc[-1]; roe=num(b,'ROE'); equity=num(b,'净资产')
+        if equity>0 and (today-b.name).days<=550: put('ROE',roe,tier(roe,[(20,6),(15,5),(10,4),(5,3),(0,1)]),f'{b.name.year}年度加权ROE {roe:.2f}%')
+        last=annual.tail(3); ps=last.get('归母利润',pd.Series(dtype=float))
+        if len(ps)==3 and ps.notna().all() and list(last.index.year)==list(range(last.index[-1].year-2,last.index[-1].year+1)):
+            n=int((ps>0).sum()); scores['盈利稳定性']=4 if n==3 and (ps.diff().dropna()>0).all() else n; values['盈利稳定性']='最近三个完整年度归母利润'
+    cash=num(a,'经营现金流'); net=num(a,'合并净利润')
+    if cash<0: risks.append('经营现金流为负')
+    if ordinary and net>0 and np.isfinite(cash):
+        ratio=cash/net; put('现金流',ratio,tier(ratio,[(1,4),(.8,3),(.5,2),(0,1)]),f'经营现金流/合并净利润 {ratio:.1%}')
+    debt=num(a,'负债率'); current=num(a,'流动比率'); quick=num(a,'速动比率'); equity=num(a,'净资产'); goodwill=num(a,'商誉')
+    if equity<0: risks.append('净资产为负')
+    if ordinary:
+        if 0<=debt: put('负债率',debt,3 if debt<=40 else 2 if debt<=60 else 1 if debt<=75 else 0,f'资产负债率 {debt:.2f}%')
+        if current>=0 and quick>=0: put('偿债',current,2 if current>=1.5 and quick>=1 else 1 if current>=1 and quick>=.5 else 0,f'流动比率 {current:.2f} / 速动比率 {quick:.2f}')
+        if equity>0 and goodwill>=0: put('商誉',goodwill/equity,2 if goodwill/equity<=.1 else 1 if goodwill/equity<=.3 else 0,f'商誉/净资产 {goodwill/equity:.1%}')
+    if r<0: risks.append('营收同比下降')
+    if num(a,'扣非利润')<0: risks.append('扣非净利润为负')
+    return scores,values,risks
+
+def finance_panel(code):
+    st.markdown('#### 💰 公司基本面分析')
+    if not st.checkbox('加载真实财报（按需查询）',key='fin_'+code): return {},{}
+    full=st.checkbox('同时获取三大报表及备用来源',key='finfull_'+code)
+    ordinary=st.checkbox('确认属于普通非金融企业（启用通用偿债及现金流评分）',key='finordinary_'+code)
+    try: f=with_progress(lambda:finance_fetch(code,full))
+    except Exception as e: st.warning('财报暂不可用：'+str(e)[:400]); return {},{}
+    a=f.iloc[-1]; st.caption('报告期：'+date_label(a.name)+'｜来源：'+f.attrs['storage_status'])
+    st.caption('披露日期：'+(date_label(a['披露日期']) if pd.notna(a.get('披露日期')) else '未取得；不可用于历史评分回测'))
+    for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率']:
+        v=a.get(k,np.nan); st.metric(k,('暂无数据' if pd.isna(v) else f'{v:.2f}%' if k in ['ROE','毛利率','负债率'] else f'{v/1e8:.2f}亿元'))
+    annual=f.loc[(f.index.month==12)&(f.index.day==31)]
+    options=[k for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率'] if k in annual and annual[k].notna().any()]
+    if options:
+        k=st.selectbox('年度财务走势',options,key='finmetric_'+code); n=st.radio('历史范围',[3,5,10],horizontal=True,key='finyears_'+code)
+        series=annual[k].tail(n); fig=go.Figure(go.Bar(x=series.index.year,y=series if k in ['ROE','毛利率','负债率'] else series/1e8,marker_color='#E05260')); fig.update_layout(height=300,yaxis_title='%' if k in ['ROE','毛利率','负债率'] else '亿元',template='plotly_white'); st.plotly_chart(fig,use_container_width=True)
+    scores,values,risks=finance_scores(f,ordinary)
+    for risk in risks: st.warning(risk)
+    st.caption('未发现上述风险不代表没有风险；毛利率行业对比、质押及审计风险尚未评分。')
+    with st.expander('财报明细、来源与评分标准'):
+        st.write(f.attrs.get('attempts',[])); st.dataframe(f.sort_index(ascending=False)); st.caption('收入增长≥20/10/5/0%得6/5/4/3分，下降不足10%得1分，否则0。利润增长≥30/15/5/0%得6/5/4/3分，下降不足20%得1分，否则0。年度ROE≥20/15/10/5/0%得6/5/4/3/1分。现金流/利润≥100/80/50/0%得4/3/2/1分。连续三年盈利且增长4分，否则按盈利年数。负债率≤40/60/75%得3/2/1分，否则0。流动/速动比率≥1.5/1得2分，≥1/0.5得1分，否则0。商誉/净资产≤10/30%得2/1分，否则0。规则未经回测。')
+    return scores,values
+
+
 def score_panel(x,code):
+    financial_scores,financial_values=finance_panel(code)
     st.markdown('#### 🎯 综合研究评分 · V1.0试行')
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
-    scores={}; values={}
+    scores=dict(financial_scores); values=dict(financial_values)
     for metric,col in [('ERP','erp'),('PE','pe'),('PB','pb')]:
         if col not in x: continue
         v=x[col].where(np.isfinite(x[col])); v=v.where(v>0) if metric!='ERP' else v
@@ -1047,7 +1150,7 @@ def score_panel(x,code):
     with st.expander('评分明细与标准'):
         st.dataframe(pd.DataFrame(rows),hide_index=True)
         st.caption('ERP分位≥90/80/70/50/30/10/0%分别得10/9/8/6/4/2/0分；PE、PB、PS分位≤10/30/50/70/90/100%分别得PE 5/4/3/2/1/0，PB 4/3/2.5/1.5/0.5/0，PS 3/2.5/2/1/0.5/0。估值至少252个此前样本，数据不超过7天。')
-        st.caption('未评项目不计零分；规则尚未回测。财务风险尚未接入，不代表没有风险。')
+        st.caption('未评项目不计零分；规则尚未回测。部分财务风险已接入，未评估风险不代表不存在。')
 
 
 def normalize_watch(value):
@@ -1639,7 +1742,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.0.5')
+st.markdown('### 股债性价比 ✨ V7.1.0')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)

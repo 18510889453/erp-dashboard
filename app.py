@@ -202,13 +202,16 @@ html, body, [data-testid="stAppViewContainer"] {font-size:18px;}
 [data-testid="stVerticalBlock"] {gap:0.65rem;}
 
 
-/* Navigation uses real buttons, not radio inputs. */
-.st-key-jelly_primary [data-testid="stHorizontalBlock"], .st-key-jelly_secondary [data-testid="stHorizontalBlock"] {flex-wrap:wrap!important; gap:6px!important;}
-.st-key-jelly_primary [data-testid="stColumn"], .st-key-jelly_secondary [data-testid="stColumn"] {flex:0 1 auto!important; width:auto!important; min-width:0!important;}
-.st-key-jelly_primary button, .st-key-jelly_secondary button {border:0!important; padding:5px 9px!important; min-height:40px; border-radius:12px!important; white-space:nowrap;}
-.st-key-jelly_primary button p, .st-key-jelly_secondary button p {white-space:nowrap;}
-.st-key-jelly_primary button[kind="primary"], .st-key-jelly_secondary button[kind="primary"] {background:rgba(150,150,160,.18)!important; color:inherit!important;}
-.st-key-jelly_primary button:active, .st-key-jelly_secondary button:active {transform:scale(.97);}
+/* Nested navigation, native buttons without radio markers. */
+.st-key-jelly_primary [data-testid="stHorizontalBlock"] {flex-wrap:wrap!important; gap:6px!important;}
+.st-key-jelly_primary [data-testid="stColumn"] {flex:1 1 125px!important; min-width:0!important;}
+.st-key-jelly_primary button {border:0!important; padding:6px 9px!important; min-height:40px; border-radius:12px!important; white-space:nowrap;}
+.st-key-jelly_primary button[kind="primary"] {background:#E05260!important; color:white!important;}
+.st-key-jelly_primary button[kind="primary"] p {color:white!important;}
+.st-key-jelly_expanded {background:#FFF0F2; border:1px solid #F0B8C0; border-radius:16px; padding:10px;}
+.st-key-jelly_expanded button[kind="secondary"] {background:white!important; color:#333!important;}
+.st-key-jelly_expanded button[kind="secondary"] p {color:#333!important;}
+.st-key-jelly_primary button:active {background:#E05260!important; color:white!important;}
 </style>""", unsafe_allow_html=True)
 START='20130101'
 
@@ -1096,7 +1099,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.6.6')
+st.markdown('### 股债性价比 ✨ V6.6.7')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1357,29 +1360,42 @@ def screen_page(years):
     favorite_button(code,'screen_favorite'); show(histories[code],names[code],years)
 
 NAV = {'股票选择':['个股','批量导入'], '研究与筛选':['估值对比','历史回测','全市场选股','估值预警'], '系统工具':['数据源状态','历史数据库']}
-# Explicit button state; no native radio circles are rendered.
-JELLY_FACES={'大盘':('🤗','😚'),'股票选择':('😋','😝'),'我的自选':('🥰','😙'),'研究与筛选':('😙','😣'),'系统工具':('🥳','😆'),'个股':('🐱','😽'),'批量导入':('🐰','🐰'),'估值对比':('🍓','🍓'),'历史回测':('🍑','🍑'),'全市场选股':('🍒','🍒'),'估值预警':('🍋','🍋'),'数据源状态':('🛡️','🛡️'),'历史数据库':('📦','📦')}
-def jelly_nav(options, state_key, default, container_key):
-    if st.session_state.get(state_key) not in options:
-        st.session_state[state_key]=default
-    selected=st.session_state[state_key]
-    def choose(value):
-        st.session_state[state_key]=value
-    with st.container(key=container_key):
-        cols=st.columns(len(options))
-        for i,(col,option) in enumerate(zip(cols,options)):
-            active=option==selected
-            face=JELLY_FACES[option][int(active)]
-            button_key=f'{container_key}_button_{i}'
-            # CSS targets the individual button key; emoji is the only marker.
-            with col:
-                st.button(f'{face} {option}',key=button_key,type='primary' if active else 'secondary',on_click=choose,args=(option,))
-    return selected
-primary=jelly_nav(['大盘','股票选择','我的自选','研究与筛选','系统工具'],'nav_primary_v654','我的自选','jelly_primary')
-if primary in ('大盘','我的自选'):
-    mode=primary
-else:
-    mode=jelly_nav(NAV[primary],'nav_v654_'+{'股票选择':'stock','研究与筛选':'research','系统工具':'tools'}[primary],NAV[primary][0],'jelly_secondary')
+# Render the active parent once, enclosing its own child buttons.
+JELLY_FACES={'大盘':'🤗','股票选择':'😋','我的自选':'🥰','研究与筛选':'😙','系统工具':'🥳','个股':'🐱','批量导入':'🐰','估值对比':'🍓','历史回测':'🍑','全市场选股':'🍒','估值预警':'🍋','数据源状态':'🛡️','历史数据库':'📦'}
+PRIMARY=['大盘','股票选择','我的自选','研究与筛选','系统工具']
+primary_key='nav_primary_v654'
+if st.session_state.get(primary_key) not in PRIMARY:
+    st.session_state[primary_key]='我的自选'
+primary=st.session_state[primary_key]
+def choose_nav(key,value):
+    st.session_state[key]=value
+
+def nav_button(option,key,state_key,active,arrow=''):
+    st.button(f'{JELLY_FACES[option]} {option}{arrow}',key=key,type='primary' if active else 'secondary',on_click=choose_nav,args=(state_key,option),use_container_width=True)
+
+def compact_row(options):
+    if not options: return
+    for col,option in zip(st.columns(len(options)),options):
+        with col:
+            nav_button(option,'nav_parent_'+str(PRIMARY.index(option)),primary_key,option==primary,' ▾' if option in NAV else '')
+
+with st.container(key='jelly_primary'):
+    if primary not in NAV:
+        compact_row(PRIMARY[:3]); compact_row(PRIMARY[3:]); mode=primary
+    else:
+        pos=PRIMARY.index(primary)
+        before=PRIMARY[:pos]; after=PRIMARY[pos+1:]
+        for i in range(0,len(before),3): compact_row(before[i:i+3])
+        child_key='nav_v654_'+{'股票选择':'stock','研究与筛选':'research','系统工具':'tools'}[primary]
+        children=NAV[primary]
+        if st.session_state.get(child_key) not in children: st.session_state[child_key]=children[0]
+        mode=st.session_state[child_key]
+        with st.container(key='jelly_expanded'):
+            nav_button(primary,'nav_parent_'+str(pos),primary_key,True,' ▾')
+            for i in range(0,len(children),2):
+                for col,option in zip(st.columns(2),children[i:i+2]):
+                    with col: nav_button(option,'nav_child_'+str(children.index(option)),child_key,option==mode)
+        for i in range(0,len(after),3): compact_row(after[i:i+3])
 red_divider()
 years=st.session_state.get('chart_years',0)
 if mode not in NAV['系统工具']:

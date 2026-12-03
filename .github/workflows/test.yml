@@ -1,0 +1,21 @@
+name: ERP tests
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: pip
+      - run: python -m pip install -r requirements.txt pytest playwright
+      - run: python -m py_compile app.py engine.py
+      - run: python -m playwright install --with-deps chromium
+      - run: python -m pytest -q
+        env:
+          ERP_RUN_BROWSER_TESTS: '1'

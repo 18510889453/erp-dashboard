@@ -1,0 +1,172 @@
+"""Run real Streamlit widgets against deterministic, offline market providers."""
+import ast
+from pathlib import Path
+import uuid
+
+import pandas as pd
+import pytest
+from streamlit.testing.v1 import AppTest
+
+
+SOURCE = Path(__file__).with_name("app.py").read_text(encoding="utf-8")
+# Only network providers are replaced. The assembled script uses the production
+# account fallback, navigation, status flow, chart, metrics and finance renderer.
+PROVIDERS = """
+def stub_series(close):
+    dates = pd.bdate_range(end=pd.Timestamp.today().normalize()-pd.Timedelta(days=1), periods=320)
+    return pd.DataFrame({'close': close, 'pe': 10., 'pe_raw': 10., 'bond': 2.,
+        'erp': 8., 'rank': 70., 'z': 0., 'mean': 8., 'std': 1.,
+        'prior_count': range(320)}, index=dates)
+
+def stock(code, adjust='', deep=False):
+    if code in ('999999', '000000'):
+        raise RuntimeError('该测试证券无可用数据')
+    x = stub_series({'600519':1400., '600036':42., '603773':56.}[code])
+    x.attrs.update(stock_code=code, adjust=adjust or '不复权')
+    return x
+
+def market():
+    x = stub_series(3600.)
+    x.attrs.update(dataset_identity='market:000985', adjust='指数点位')
+    return x
+
+def finance_fetch(code, full=False):
+    x = pd.DataFrame({'收入':[100_000_000.]}, index=pd.DatetimeIndex(['2026-09-30']))
+    x.attrs.update(stock_code=code, full=full, storage_status='测试夹具')
+    return x
+"""
+
+
+@pytest.fixture
+def app(tmp_path, monkeypatch):
+    monkeypatch.setenv("ERP_DB_PATH", str(tmp_path / "test.sqlite3"))
+    assert SOURCE.count("\nNAV =") == 1
+    return AppTest.from_string(SOURCE.replace("\nNAV =", "\n" + PROVIDERS + "\nNAV ="))
+
+
+def check(at):
+    assert not at.exception
+    assert not at.error, [e.value for e in at.error]
+
+
+def stock_menu(at):
+    at.button(key="nav_parent_2").click().run()
+    check(at)
+
+
+def edit(at, code):
+    at.text_input(key="single_name_query").set_value(code).run()
+    check(at)
+
+
+def submit(at):
+    at.button(key="submit_stock_v715").click().run()
+    assert not at.exception
+
+
+def active(at):
+    return at.session_state["active_query_v715"]
+
+
+def captions(at):
+    return [c.value for c in at.caption]
+
+
+def test_submit_and_navigation_clear_previous_result(app):
+    app.run()
+    stock_menu(app)
+    edit(app, "600519")
+    assert not any("数据集：" in c for c in captions(app))
+    submit(app)
+    check(app)
+    first = active(app)["id"]
+    assert any(f"数据集：600519｜请求编号：{first}" in c for c in captions(app))
+    app.button(key="nav_parent_0").click().run()
+    check(app)
+    assert any("数据集：market:000985" in c for c in captions(app))
+    assert all("600519" not in c for c in captions(app))
+    assert active(app)["id"] != first
+
+
+def test_finance_error_and_retry_are_scoped(app):
+    app.run()
+    stock_menu(app)
+    edit(app, "603773")
+    submit(app)
+    check(app)
+    app.checkbox(key="fin_603773").check().run()
+    check(app)
+    assert "财报证券：603773" in captions(app)
+    edit(app, "600519")
+    assert all("603773" not in c for c in captions(app))
+    submit(app)
+    check(app)
+    assert active(app)["status"] == "ready"
+    edit(app, "999999")
+    submit(app)
+    assert active(app)["status"] == "error"
+    assert active(app)["frame"] is None
+    assert all("数据集：" not in c for c in captions(app))
+    failed = active(app)["id"]
+    app.button(key="retry_v715").click().run()
+    assert active(app)["id"] != failed
+    assert active(app)["status"] == "error"
+    edit(app, "600036")
+    submit(app)
+    check(app)
+    assert active(app)["identity"] == "stock:600036"
+
+
+def test_guest_sessions_keep_separate_requests(app):
+    first = app.run()
+    second = AppTest.from_string(SOURCE.replace("\nNAV =", "\n" + PROVIDERS + "\nNAV =")).run()
+    for at, code in ((first, "600036"), (second, "600519")):
+        stock_menu(at)
+        edit(at, code)
+        submit(at)
+        check(at)
+    assert active(first)["identity"] == "stock:600036"
+    assert active(second)["identity"] == "stock:600519"
+    assert active(first)["id"] != active(second)["id"]
+
+
+def test_old_responses_cannot_replace_ready_or_new_requests():
+    functions = {"request_new", "request_matches", "request_accept", "query_result"}
+    nodes = [n for n in ast.parse(SOURCE).body if isinstance(n, ast.FunctionDef) and n.name in functions]
+
+    class Rerun(Exception):
+        pass
+
+    class Stub:
+        session_state = {}
+
+        def info(self, _):
+            pass
+
+        def rerun(self):
+            raise Rerun
+
+    stub = Stub()
+    namespace = {"uuid": uuid, "st": stub, "with_progress": lambda fetch: fetch(),
+                 "clear_result_on_next_render": lambda: None}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "app.py", "exec"), namespace)
+    new = namespace["request_new"]
+    run = namespace["query_result"]
+    old = new("stock:603773", "不复权")
+    newer = new("stock:600519", "不复权")
+    key = "active_query_v715"
+    frame = pd.DataFrame({"close": [56.]})
+    frame.attrs.update(stock_code="603773", adjust="不复权")
+    ready = namespace["request_accept"](old, old, frame)
+    for replacement, fail in ((newer, False), (newer, True), (ready, True)):
+        stub.session_state[key] = old
+
+        def fetch():
+            stub.session_state[key] = replacement
+            if fail:
+                raise RuntimeError("late error")
+            return frame
+
+        with pytest.raises(Rerun):
+            run(old["identity"], old["adjust"], old["deep"], fetch)
+        assert stub.session_state[key] is replacement

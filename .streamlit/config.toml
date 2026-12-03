@@ -1,0 +1,3 @@
+[client]
+# Keep the quarantine consistent until request-bound CSV/XLSX export is available.
+disableDataExport = true

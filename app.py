@@ -63,7 +63,15 @@ def stock_bands(x):
     return x
 
 st.set_page_config(page_title='股债性价比',layout='wide')
-START='20130101'
+st.markdown("""<style>
+html, body, [data-testid="stAppViewContainer"] {font-size:18px;}
+.stMarkdown p, [data-testid="stWidgetLabel"] p, [data-testid="stCaptionContainer"] p, [data-testid="stMetricLabel"] p {font-size:18px !important; line-height:1.45;}
+.stButton button, .stDownloadButton button, input, textarea, [data-baseweb="select"] {font-size:18px !important;}
+[data-testid="stMetricValue"] {font-size:2rem !important;}
+[data-testid="stRadio"] label {font-size:18px !important;}
+.block-container {padding-top:2rem; padding-bottom:2rem;}
+</style>""", unsafe_allow_html=True)
+START='20130101' 
 @st.cache_data(ttl=900,show_spinner=False)
 def bond():
     return clean(ak.bond_zh_us_yield_em(start_date=START),{'日期':'date','中国国债收益率10年':'bond'})
@@ -73,10 +81,15 @@ def index_data(code):
     if raw.empty or not raw['指数代码'].astype(str).str.zfill(6).eq(code).all(): raise ValueError('指数身份无法核验')
     return raw
 @st.cache_data(ttl=900,show_spinner=False)
-def market():
+def market(_notify=None):
+    if _notify: _notify(15,'获取指数行情')
     price=clean(ak.index_zh_daily_sina(symbol='sh000001'),{'date':'date','close':'close'})
+    if _notify: _notify(40,'获取指数估值')
     pe=clean(index_data('000985'),{'日期':'date','滚动市盈率':'pe'})
-    return finish(combine(price,pe,bond()))
+    if _notify: _notify(65,'获取国债收益率')
+    b=bond()
+    if _notify: _notify(85,'计算ERP及参考线')
+    return finish(combine(price,pe,b))
 def finish(x,individual=False):
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
     x=x.loc[(x.index<today)&(x.index>=pd.Timestamp('2013-01-01'))]
@@ -113,9 +126,11 @@ def stock_price(code,adjust=""):
     raise RuntimeError('行情接口均失败：'+'；'.join(errors))
 
 @st.cache_data(ttl=900,show_spinner=False)
-def stock(code,adjust="",_shared_bond=None):
+def stock(code,adjust="",_shared_bond=None,_notify=None):
+    if _notify: _notify(15,"获取股票行情")
     p,source=stock_price(code,adjust)
     try:
+        if _notify: _notify(40,"获取历史估值及国债数据")
         candidates=[]
         errors=[]
         for label,fetch,mapping in [
@@ -127,6 +142,7 @@ def stock(code,adjust="",_shared_bond=None):
                 candidates.append((trial,label))
             except Exception as e: errors.append(label+': '+str(e)[:100])
         if not candidates: raise ValueError('；'.join(errors))
+        if _notify: _notify(85,"选择有效估值并整理结果")
         x,label=max(candidates,key=lambda t:(t[0].erp.last_valid_index(),t[0].erp.count()))
         x.attrs['valuation_source']=label
         x.attrs['adjust']=adjust or '不复权'
@@ -155,7 +171,11 @@ def chart(x,title):
         f.add_trace(go.Scatter(x=x.index,y=x.erp.where((x.erp-x['mean'])*k>=0,x['mean']).where(x.erp.notna()),fill='tonexty',fillcolor='rgba(163,61,80,.20)' if k==1 else 'rgba(115,154,203,.25)',line=dict(width=0),showlegend=False,hoverinfo='skip'),row=2,col=1)
     f.update_yaxes(title_text='价格 / 点位',row=1,col=1); f.update_yaxes(title_text='ERP（百分点）',row=2,col=1)
     f.update_layout(template='plotly_white',height=540,hovermode='x unified',legend=dict(orientation='h',y=-.12),margin=dict(l=10,r=10,t=10,b=40))
-    st.plotly_chart(f,use_container_width=True)
+    f.update_yaxes(fixedrange=True)
+    f.update_xaxes(fixedrange=False, type='date')
+    f.update_layout(dragmode='pan',font=dict(size=16),legend=dict(font=dict(size=14)))
+    st.caption('左右拖动时间轴；使用 + / − 横向缩放，重置恢复全部时间范围。')
+    st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage','toggleSpikelines','hoverClosestCartesian','hoverCompareCartesian']})
 def summary(x):
     a=x.dropna(subset=['erp']).iloc[-1]; c=st.columns(3)
     c[0].metric('共同数据日价格',f'{a.close:,.2f}'); c[1].metric('ERP',f'{a.erp:.2f}%'); c[2].metric('历史分位',f'{a["rank"]:.1f}%' if pd.notna(a['rank']) else '样本不足')
@@ -171,7 +191,17 @@ def show(x,title,years):
     summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
     with st.expander('导出数据'):
         st.download_button('下载 CSV',x.to_csv().encode('utf-8-sig'),'data.csv')
-st.markdown('### 股债性价比 V5.4')
+def with_progress(fetch):
+    bar=st.progress(0,text='准备查询（可能使用缓存）')
+    try:
+        result=fetch(lambda n,msg:bar.progress(n,text=msg+'（阶段进度）'))
+        bar.progress(100,text='查询完成')
+        return result
+    except Exception:
+        bar.empty()
+        raise
+
+st.markdown('### 股债性价比 V5.5')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 mode=st.radio('功能',['大盘','个股','批量导入','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
@@ -183,11 +213,11 @@ def main():
     try:
         if mode=='大盘':
             st.caption('中证全指盈利收益率（100/PE-TTM）－中国10年期国债收益率；对照上证指数')
-            show(market(),'上证指数',years)
+            show(with_progress(lambda notify:market(_notify=notify)),'上证指数',years)
         elif mode=='个股':
             code=st.text_input('输入六位股票代码',max_chars=6)
             adjust=st.selectbox('价格口径',['','qfq','hfq'],format_func=lambda v:{'':'不复权','qfq':'前复权','hfq':'后复权'}[v])
-            if code and codes(code)==[code]: show(stock(code,adjust),code,years)
+            if code and codes(code)==[code]: show(with_progress(lambda notify:stock(code,adjust,_notify=notify)),code,years)
             elif code: st.warning('请输入六位数字')
         elif mode=='批量导入':
             text=st.text_area('粘贴股票代码（每批最多20只）'); file=st.file_uploader('或上传 CSV、TXT、XLSX',type=['csv','txt','xlsx'])
@@ -195,11 +225,12 @@ def main():
             pool=codes(text)
             if len(pool)>20: st.warning('请分批导入'); return
             if st.button('开始查询') and pool:
+                started=time.monotonic()
+                progress=st.progress(0,text='准备查询：获取共享国债数据')
                 shared=bond()
+                progress.progress(0,text=f'正在查询 0/{len(pool)} 只股票（最多3只并行）')
                 rows=[]
                 histories={}
-                started=time.monotonic()
-                progress=st.progress(0,text='开始查询')
                 output=st.empty()
                 def fetch_one(code):
                     try:
@@ -244,11 +275,11 @@ def main():
                     show(histories[code],names.get(code,code),years)
 
         else:
-            cost=st.number_input('单边成本（%）',0.,2.,.1)/100; x=market(); r=band_backtest(x,cost)
+            cost=st.number_input('单边成本（%）',0.,2.,.1)/100; x=with_progress(lambda notify:market(_notify=notify)); r=band_backtest(x,cost)
             if years: r=r.loc[r.index>=x.index.max()-pd.DateOffset(years=years)]
             if len(r)<30: st.warning('样本不足'); return
             st.caption('按标准差五档模拟权益权重20/35/50/65/80%；次日收盘调仓；现金零收益；指数不含股息。')
-            st.line_chart((1+r[['strategy','benchmark']]).cumprod().rename(columns={'strategy':'策略','benchmark':'指数持有'})); st.dataframe(pd.DataFrame({'策略':metrics(r.strategy),'指数持有':metrics(r.benchmark)}).style.format('{:.2%}'))
+            nav=(1+r[['strategy','benchmark']]).cumprod().rename(columns={'strategy':'策略','benchmark':'指数持有'}); f=go.Figure([go.Scatter(x=nav.index,y=nav[c],name=c) for c in nav]); f.update_layout(template='plotly_white',dragmode='pan',font=dict(size=16),height=400); f.update_yaxes(fixedrange=True); st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage']}); st.dataframe(pd.DataFrame({'策略':metrics(r.strategy),'指数持有':metrics(r.benchmark)}).style.format('{:.2%}'))
             st.download_button('导出回测',r.to_csv().encode('utf-8-sig'),'backtest.csv')
     except Exception as e: st.error('数据获取或计算失败，没有使用模拟行情。'); st.code(str(e))
 main()

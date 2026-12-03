@@ -577,8 +577,94 @@ def normalize_watch(value):
     if not isinstance(value,dict): return {}
     return {str(c):str(g).strip()[:40] or '默认分组' for c,g in list(value.items())[:100] if re.fullmatch(r'\d{6}',str(c)) and isinstance(g,str)}
 
+# Supabase Auth and RLS-protected REST API; no privileged key required.
+def cloud_config():
+    try:
+        cfg=st.secrets['supabase']; url=str(cfg['url']).rstrip('/'); key=str(cfg['key'])
+        if not re.fullmatch(r'https://[a-z0-9-]+\.supabase\.co',url) or not key.startswith('sb_publishable_'): return None
+        return url,key
+    except Exception: return None
+
+def cloud_request(path, method='GET', payload=None, token=None, params=None, prefer=None):
+    url,key=cloud_config()
+    headers={'apikey':key,'Content-Type':'application/json'}
+    if token: headers['Authorization']='Bearer '+token
+    if prefer: headers['Prefer']=prefer
+    r=requests.request(method,url+path,headers=headers,json=payload,params=params,timeout=(5,15))
+    if not r.ok: raise RuntimeError(f'云端请求失败（HTTP {r.status_code}）')
+    return r.json() if r.content else None
+
+def cloud_token():
+    ss=st.session_state; a=ss['cloud_auth']
+    if time.time()>=a['expiry']-60:
+        fresh=cloud_request('/auth/v1/token','POST',{'refresh_token':a['refresh_token']},params={'grant_type':'refresh_token'})
+        a.update(access_token=fresh['access_token'],refresh_token=fresh['refresh_token'],expiry=time.time()+fresh.get('expires_in',3600))
+    return a['access_token']
+
+def cloud_load():
+    a=st.session_state['cloud_auth']
+    rows=cloud_request('/rest/v1/user_settings',token=cloud_token(),params={'user_id':'eq.'+a['uid'],'select':'watchlist,watch_groups'})
+    row=rows[0] if rows else {}
+    groups=row.get('watch_groups',{})
+    if not isinstance(groups,dict): groups={}
+    return normalize_watch({c:groups.get(c,'默认分组') for c in row.get('watchlist',[]) if isinstance(c,str)})
+
+def cloud_save(data):
+    a=st.session_state['cloud_auth']
+    cloud_request('/rest/v1/user_settings','POST',{'user_id':a['uid'],'watchlist':list(data),'watch_groups':data,'updated_at':pd.Timestamp.now(tz='UTC').isoformat()},token=cloud_token(),params={'on_conflict':'user_id'},prefer='resolution=merge-duplicates,return=minimal')
+
+def account_panel():
+    ss=st.session_state
+    if not cloud_config():
+        st.warning('云端连接未配置或格式不正确，暂用本机收藏。')
+        return
+    if 'cloud_auth' in ss:
+        st.caption('已登录：'+ss['cloud_auth']['email'])
+        if st.button('退出账号',key='cloud_logout'):
+            try: cloud_request('/auth/v1/logout','POST',token=cloud_token())
+            except Exception: pass
+            ss.clear(); st.query_params.clear(); st.rerun()
+        if 'cloud_loaded' not in ss:
+            try:
+                ss['watch_data']=cloud_load(); ss['cloud_loaded']=True
+            except Exception:
+                st.error('云端收藏读取失败，未覆盖任何数据。请重试或退出后重新登录。')
+                if st.button('重试云端读取'): st.rerun()
+                st.stop()
+        if st.button('同步其他设备的收藏',key='cloud_reload'):
+            try: ss['watch_data']=cloud_load(); ss.pop('watch_result',None); st.rerun()
+            except Exception: st.error('同步失败，保留当前收藏。')
+        return
+    with st.expander('账号登录 / 注册',expanded=not ss.get('guest_mode',False)):
+        action=st.radio('操作',['登录','注册'],horizontal=True,key='cloud_action')
+        with st.form('cloud_login_form'):
+            email=st.text_input('邮箱'); password=st.text_input('密码',type='password')
+            submit=st.form_submit_button(action)
+        if submit:
+            if not email.strip() or len(password)<8: st.warning('请输入邮箱和至少8位密码。')
+            else:
+                try:
+                    if action=='注册':
+                        cloud_request('/auth/v1/signup','POST',{'email':email.strip(),'password':password})
+                        st.success('注册请求已提交。若收到验证邮件，请完成验证后登录。')
+                    else:
+                        a=cloud_request('/auth/v1/token','POST',{'email':email.strip(),'password':password},params={'grant_type':'password'})
+                        ss.clear(); st.query_params.clear()
+                        ss['cloud_auth']={'uid':a['user']['id'],'email':a['user'].get('email',email),'access_token':a['access_token'],'refresh_token':a['refresh_token'],'expiry':time.time()+a.get('expires_in',3600)}
+                        st.rerun()
+                except Exception: st.error('认证未成功，请检查邮箱、密码、邮箱验证状态或网络。')
+        if st.button('游客访问',key='cloud_guest'): ss['guest_mode']=True; st.rerun()
+    if not ss.get('guest_mode'): st.stop()
+
+
 def save_watch(data):
     data=normalize_watch(data)
+    if 'cloud_auth' in st.session_state:
+        try: cloud_save(data)
+        except Exception:
+            st.error('云端保存失败，原收藏未修改，请重试。'); st.stop()
+        st.session_state['watch_data']=data
+        return
     st.session_state['watch_data']=data
     st.session_state['watch_pending']=data.copy()
     st.session_state['watch_revision']=st.session_state.get('watch_revision',0)+1
@@ -586,6 +672,7 @@ def save_watch(data):
 
 def init_watch():
     ss=st.session_state
+    if 'cloud_auth' in ss: return
     pending=ss.get('watch_pending')
     revision=ss.get('watch_revision',0)
     reply=None
@@ -694,8 +781,9 @@ def alert_page(years):
 
 def watch_page(years):
     pool=favorites()
-    st.caption(f'已收藏 {len(pool)} 只股票 · '+('本机自动保存已启用' if st.session_state.get('watch_storage_ok') else '本次会话及当前网址已保存；本机存储尚未确认'))
-    if not st.session_state.get('watch_storage_ok'):
+    if 'cloud_auth' in st.session_state: st.caption(f'已收藏 {len(pool)} 只股票 · 云端账号保存')
+    else: st.caption(f'已收藏 {len(pool)} 只股票 · '+('本机自动保存已启用' if st.session_state.get('watch_storage_ok') else '本次会话及当前网址已保存；本机存储尚未确认'))
+    if 'cloud_auth' not in st.session_state and not st.session_state.get('watch_storage_ok'):
         st.caption('若浏览器禁止存储，重新打开普通首页可能无法恢复收藏。可在下方备份。')
     data=st.session_state['watch_data']
     with st.expander('收藏管理与备份'):
@@ -826,8 +914,9 @@ def compare_page(years):
         change_favorites(add=list(histories)); st.rerun()
 
 
+account_panel()
 init_watch()
-st.markdown('### 股债性价比 V6.4.2')
+st.markdown('### 股债性价比 V6.5')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
@@ -1086,7 +1175,7 @@ def screen_page(years):
     code=st.selectbox('选择股票查看走势',result['代码'].tolist(),format_func=lambda c:f'{names[c]} ({c})',key='screen_detail')
     favorite_button(code,'screen_favorite'); show(histories[code],names[code],years)
 
-st.caption('V6.4.2 · 自选股自动保存增强版')
+st.caption('V6.5 · 账号登录与云端收藏')
 mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测','全市场选股','估值预警','数据源状态','历史数据库'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
 if st.button('立即刷新'):

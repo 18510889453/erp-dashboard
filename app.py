@@ -598,6 +598,13 @@ def time_axis(fig, bottom_axis=None):
         bgcolor='#F5E9EB', bordercolor='#E05260', borderwidth=1))
 
 def chart(x,title):
+    st.markdown("""<div style="display:flex;flex-wrap:wrap;gap:8px 18px;font-size:14px;margin:8px 0">
+    <span><span style="color:#A33D50">■</span> 红色背景：机会观察区</span>
+    <span><span style="color:#739ACB">■</span> 蓝色背景：风险观察区</span>
+    <span><span style="color:#A66B08">━</span> 金线：历史均值</span>
+    <span><span style="color:#A33D50">━</span> 酒红线：股价 / ERP走势</span>
+    </div>""", unsafe_allow_html=True)
+    st.caption('红色虚线：均值上方1/2个标准差；蓝色虚线：均值下方1/2个标准差。上图背景达到±1个标准差才标记观察区；下图填色仅表示ERP高于或低于均值。颜色不是买卖信号。')
     x=x.copy()
     x.loc[x.erp.isna(),['mean','std','z']]=np.nan
     if x.erp.notna().sum()==0: st.warning('当前显示区间没有有效ERP，请扩大时间范围。')
@@ -1031,7 +1038,12 @@ def score_panel(x,code):
     for dim,maximum,items in SCORE_RULES:
         for n,m in items: rows.append({'维度':dim,'指标':n,'满分':m,'得分':scores.get(n),'依据':values.get(n,'待接入或有效数据不足')})
     coverage=sum(r['满分'] for r in rows if r['得分'] is not None); earned=sum(v for v in scores.values() if v is not None)
-    st.metric('已评项目得分',f'{earned:g} / {coverage}分'); st.progress(coverage/100,text=f'评分数据覆盖 {coverage}%'); st.info('当前仅为部分评分，不生成100分总评级或上涨概率。')
+    st.metric('已评项目得分',f'{earned:g} / {coverage}分' if coverage else '暂无评分')
+    st.markdown(f"**评分完成度：{coverage} / 100**")
+    st.markdown(f'<div role="progressbar" aria-label="评分完成度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="{coverage}" style="height:10px;background:#D9D9D9;border-radius:8px;overflow:hidden"><div style="height:100%;width:{coverage}%;background:#E05260;border-radius:8px"></div></div>',unsafe_allow_html=True)
+    st.caption(f'珊瑚红：已评估 {coverage}% · 灰色：未评估 {100-coverage}%')
+    if coverage<100:
+        st.caption('目前只评估了部分指标，不能据此判断整体投资价值或上涨概率。' if coverage else '暂无满足条件的评分数据。')
     with st.expander('评分明细与标准'):
         st.dataframe(pd.DataFrame(rows),hide_index=True)
         st.caption('ERP分位≥90/80/70/50/30/10/0%分别得10/9/8/6/4/2/0分；PE、PB、PS分位≤10/30/50/70/90/100%分别得PE 5/4/3/2/1/0，PB 4/3/2.5/1.5/0.5/0，PS 3/2.5/2/1/0.5/0。估值至少252个此前样本，数据不超过7天。')
@@ -1627,7 +1639,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.0.3')
+st.markdown('### 股债性价比 ✨ V7.0.5')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -2079,6 +2091,6 @@ def main():
             research_page(years)
     except Exception as e: st.error('数据获取或计算失败，没有使用模拟行情。'); st.code(str(e))
 main()
-st.caption('红色：机会观察区；蓝色：风险观察区。日频数据，不是买卖指令。')
+st.caption('ERP图上方有颜色图例。日频数据，不是买卖指令。')
 with st.expander('数据来源与使用说明'):
     st.caption('来源：原始API直连及AKShare备用：中证指数、新浪、腾讯、东方财富、百度股市通、乐咕乐股及国债收益率。页面开启时每15分钟尝试刷新。滚动参考线仅使用此前10年数据，大盘至少252个有效样本；个股120至251个此前样本仅供参考，252个起才显示正式观察区。')

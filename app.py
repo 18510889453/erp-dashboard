@@ -73,9 +73,21 @@ def request_accept(current, token, frame):
         raise ValueError('数据身份或价格口径不一致')
     return dict(current,status='ready',frame=frame.copy(deep=True))
 
+def clear_result_on_next_render():
+    st.session_state['clear_result_v716'] = True
+    st.session_state['result_generation_v716'] = st.session_state.get('result_generation_v716', 0) + 1
+
+
 def invalidate_request():
-    st.session_state.pop('active_query_v715',None)
-    st.session_state.pop('submitted_stock_v715',None)
+    st.session_state.pop('active_query_v715', None)
+    st.session_state.pop('submitted_stock_v715', None)
+    clear_result_on_next_render()
+
+
+def start_request(identity, adjust, deep):
+    st.session_state['active_query_v715'] = request_new(identity, adjust, deep)
+    clear_result_on_next_render()
+    st.rerun()
 
 def export_buttons(frame, filename, include_index=False, percent_points=None, ratios=(), identity=None, request_id=None):
     # Fail closed: native static media URLs cannot be revoked reliably at query submission.
@@ -1869,7 +1881,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.5')
+st.markdown('### 股债性价比 ✨ V7.1.6')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -2145,7 +2157,6 @@ primary=st.session_state[primary_key]
 def choose_nav(key,value):
     invalidate_request()
     st.session_state[key]=value
-    st.session_state['result_generation']=st.session_state.get('result_generation',0)+1
 
 def nav_button(option,key,state_key,active,arrow=''):
     st.button(f'{JELLY_FACES[option]} {option}{arrow}',key=key,type='primary' if active else 'secondary',on_click=choose_nav,args=(state_key,option),use_container_width=True)
@@ -2174,15 +2185,16 @@ with st.container(key='jelly_primary'):
                     with col: nav_button(option,'nav_child_'+str(children.index(option)),child_key,option==mode)
         for i in range(0,len(after),3): compact_row(after[i:i+3])
 red_divider()
-years=st.session_state.get('chart_years',3)
-if mode not in NAV['系统工具']:
-    range_col, refresh_col=st.columns([3,2])
-    with range_col:
-        years=st.selectbox('时间范围',[0,1,3,5,10],index=2,format_func=lambda n:'全部历史' if n==0 else f'近{n}年',key='chart_years',label_visibility='collapsed')
-    with refresh_col:
+with st.container(key='query_toolbar'):
+    years=st.session_state.get('chart_years',3)
+    if mode not in NAV['系统工具']:
+        range_col, refresh_col=st.columns([3,2])
+        with range_col:
+            years=st.selectbox('时间范围',[0,1,3,5,10],index=2,format_func=lambda n:'全部历史' if n==0 else f'近{n}年',key='chart_years',label_visibility='collapsed')
+        with refresh_col:
+            refresh_all=st.button('🔄 立即刷新',use_container_width=True)
+    else:
         refresh_all=st.button('🔄 立即刷新',use_container_width=True)
-else:
-    refresh_all=st.button('🔄 立即刷新',use_container_width=True)
 if refresh_all:
     invalidate_request()
     db_expire()
@@ -2196,30 +2208,59 @@ if refresh_all:
     st.session_state.pop('screen_result',None)
 red_divider()
 def query_result(identity, adjust, deep, fetch):
-    active=st.session_state.get('active_query_v715')
-    if not active or (active['identity'],active['adjust'],active['deep'])!=(identity,adjust,deep):
-        st.session_state['active_query_v715']=request_new(identity,adjust,deep)
-        st.rerun()
-    if active['status']=='loading':
-        st.info('正在查询：'+identity+'｜请求：'+active['id'])
+    active = st.session_state.get('active_query_v715')
+    if not active or (active['identity'], active['adjust'], active['deep']) != (identity, adjust, deep):
+        start_request(identity, adjust, deep)
+    if active['status'] == 'loading':
+        st.info('正在查询：' + identity + '｜请求：' + active['id'])
         try:
-            frame=with_progress(fetch)
-            current=st.session_state.get('active_query_v715')
-            st.session_state['active_query_v715']=request_accept(current,active,frame)
+            frame = with_progress(fetch)
+            current = st.session_state.get('active_query_v715')
+            if request_matches(current, active) and current['status'] == 'loading':
+                st.session_state['active_query_v715'] = request_accept(current, active, frame)
         except Exception as exc:
-            current=st.session_state.get('active_query_v715')
-            if request_matches(current,active):
-                st.session_state['active_query_v715']=dict(active,status='error',frame=None,error=str(exc)[:250])
+            current = st.session_state.get('active_query_v715')
+            if request_matches(current, active) and current['status'] == 'loading':
+                st.session_state['active_query_v715'] = dict(
+                    active, status='error', frame=None, error=str(exc)[:250]
+                )
+        # Discard progress and any partially rendered page before showing the terminal state.
+        clear_result_on_next_render()
         st.rerun()
-    if active['status']=='error':
-        st.error('查询失败：'+active.get('error','未知错误'))
-        if st.button('重试当前查询',key='retry_v715'):
-            st.session_state['active_query_v715']=request_new(identity,adjust,deep); st.rerun()
+    if active['status'] == 'error':
+        st.error('查询失败：' + active.get('error', '未知错误'))
+        if st.button('重试当前查询', key='retry_v715'):
+            start_request(identity, adjust, deep)
         return None
-    if active['status']=='ready': return active['frame'].copy(deep=True)
+    if active['status'] == 'ready':
+        return active['frame'].copy(deep=True)
     return None
 
-def main():
+
+def stock_query_controls():
+    query=st.text_input('🔍 搜索股票名称或代码',placeholder='例如：银行、茅台、6005',key='single_name_query',on_change=invalidate_request).strip()
+    code=''
+    if re.fullmatch(r'\d{6}',query):
+        code=query
+    elif query:
+        names,matches,count=stock_search(query)
+        if count<5000: st.caption('名称库可能不完整，支持直接输入六位代码。')
+        if matches:
+            st.caption(f'找到 {len(matches)} 只匹配股票'+('，显示前100只' if len(matches)>100 else ''))
+            code=st.selectbox('选择股票',matches[:100],index=None,placeholder='请选择要查询的股票',format_func=lambda c:f'{names[c]} ({c})',key='single_match_'+query,on_change=invalidate_request) or ''
+        else: st.info('未找到匹配股票，请尝试其他名称或六位代码。')
+    adjust=st.selectbox('价格口径',['','qfq','hfq'],format_func=lambda v:{'':'不复权','qfq':'前复权','hfq':'后复权'}[v],key='single_adjust',on_change=invalidate_request)
+    deep=st.radio('查询模式',['极速','深度'],horizontal=True,key='single_query_mode',on_change=invalidate_request)=='深度'
+    signature=(code,adjust or '不复权',deep)
+    if st.session_state.get('submitted_stock_v715') is not None and st.session_state['submitted_stock_v715'] != signature:
+        invalidate_request()
+    if st.button('🔍 提交个股查询',key='submit_stock_v715',disabled=not bool(re.fullmatch(r'\d{6}',code))):
+        st.session_state['submitted_stock_v715']=signature
+        start_request('stock:'+code,signature[1],deep)
+    return code, adjust, deep, signature
+
+
+def main(stock_controls):
     try:
         if mode=='大盘':
             st.caption('中证全指盈利收益率（100/PE-TTM）－中国10年期国债收益率；对照上证指数')
@@ -2229,38 +2270,20 @@ def main():
             st.markdown('#### 上证指数与ERP历史走势')
             show(x,'上证指数',years)
         elif mode=='ETF与指数':
-            kind=st.radio('品种',['ETF','指数'],horizontal=True,key='typed_kind')
+            kind=st.radio('品种',['ETF','指数'],horizontal=True,key='typed_kind',on_change=clear_result_on_next_render)
             catalog=ETF_NAMES if kind=='ETF' else INDEX_NAMES
-            choice=st.selectbox('常用品种',['']+list(catalog),format_func=lambda c:catalog.get(c,'手动输入代码'),key='typed_choice')
-            code=choice or st.text_input('六位证券代码',key='typed_query')
+            choice=st.selectbox('常用品种',['']+list(catalog),format_func=lambda c:catalog.get(c,'手动输入代码'),key='typed_choice',on_change=clear_result_on_next_render)
+            code=choice or st.text_input('六位证券代码',key='typed_query',on_change=clear_result_on_next_render)
             if re.fullmatch(r'\d{6}',code): security_panel(('etf:' if kind=='ETF' else 'idx:')+code,years)
         elif mode=='个股':
-            query=st.text_input('🔍 搜索股票名称或代码',placeholder='例如：银行、茅台、6005',key='single_name_query').strip()
-            code=''
-            if re.fullmatch(r'\d{6}',query):
-                code=query
-            elif query:
-                names,matches,count=stock_search(query)
-                if count<5000: st.caption('名称库可能不完整，支持直接输入六位代码。')
-                if matches:
-                    st.caption(f'找到 {len(matches)} 只匹配股票'+('，显示前100只' if len(matches)>100 else ''))
-                    code=st.selectbox('选择股票',matches[:100],index=None,placeholder='请选择要查询的股票',format_func=lambda c:f'{names[c]} ({c})',key='single_match_'+query) or ''
-                else: st.info('未找到匹配股票，请尝试其他名称或六位代码。')
-            adjust=st.selectbox('价格口径',['','qfq','hfq'],format_func=lambda v:{'':'不复权','qfq':'前复权','hfq':'后复权'}[v],key='single_adjust')
-            deep=st.radio('查询模式',['极速','深度'],horizontal=True,key='single_query_mode')=='深度'
-            signature=(code,adjust or '不复权',deep)
-            if st.session_state.get('submitted_stock_v715')!=signature:
-                invalidate_request()
-            if st.button('🔍 提交个股查询',key='submit_stock_v715',disabled=not bool(re.fullmatch(r'\d{6}',code))):
-                st.session_state['submitted_stock_v715']=signature
-                st.session_state['active_query_v715']=request_new('stock:'+code,signature[1],deep)
-                st.rerun()
-            if st.session_state.get('submitted_stock_v715')==signature:
-                x=query_result('stock:'+code,signature[1],deep,lambda:stock(code,adjust,deep=deep))
+            code, adjust, deep, signature = stock_controls
+            if st.session_state.get('submitted_stock_v715') == signature:
+                x = query_result('stock:'+code, signature[1], deep, lambda: stock(code, adjust, deep=deep))
                 if x is not None:
-                    favorite_button(code,'single_favorite')
-                    show(x,code,years)
-            else: st.info('请确认代码、复权及查询模式后提交；旧结果已失效。')
+                    favorite_button(code, 'single_favorite')
+                    show(x, code, years)
+            else:
+                st.info('请确认代码、复权及查询模式后提交；旧结果已失效。')
         elif mode=='批量导入':
             keyword=st.text_input('🔍 按股票名称或代码筛选',placeholder='例如：银行、证券、6005',key='batch_name_query').strip()
             selected=[]
@@ -2354,9 +2377,23 @@ def main():
         else:
             research_page(years)
     except Exception as e: st.error('数据获取或计算失败，没有使用模拟行情。'); st.code(str(e))
-# Navigation and explicit submission invalidate active requests before rendering.
-with st.container(key='result_page_v715'):
-    main()
+# Stable page positions prevent stock controls or a changed toolbar from shifting
+# the result Delta path. A single placeholder owns the whole result subtree.
+with st.container(key='query_controls'):
+    stock_controls = stock_query_controls() if mode == '个股' else None
+# Streamlit can retain individual elements after the placeholder is replaced.
+# Suppress only nodes the frontend has marked stale, within the result surface.
+st.markdown(
+    '<style>.st-key-result_surface [data-stale="true"] {display:none !important;}</style>',
+    unsafe_allow_html=True,
+)
+with st.container(key='result_surface'):
+    result_slot = st.empty()
+    if st.session_state.pop('clear_result_v716', False):
+        result_slot.empty()
+    with result_slot.container():
+        with st.container(key=f"result_v716_{st.session_state.get('result_generation_v716', 0)}"):
+            main(stock_controls)
 st.caption('ERP图上方有颜色图例。日频数据，不是买卖指令。')
 with st.expander('数据来源与使用说明'):
     st.caption('来源：原始API直连及AKShare备用：中证指数、新浪、腾讯、东方财富、百度股市通、乐咕乐股及国债收益率。为防止旧组件残留，取消定时局部刷新；使用立即刷新。滚动参考线仅使用此前10年数据，大盘至少252个有效样本；个股120至251个此前样本仅供参考，252个起才显示正式观察区。')

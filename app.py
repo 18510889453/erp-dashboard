@@ -26,7 +26,7 @@ def finish(x):
     return bands(x)
 @st.cache_data(ttl=900,show_spinner=False)
 def stock(code):
-    p=clean(ak.stock_zh_a_hist(symbol=code,period='daily',start_date=START,end_date=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d'),adjust='qfq'),{'日期':'date','收盘':'close'})
+    p=clean(ak.stock_zh_a_hist_em(symbol=code,period='daily',start_date=START,end_date=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d'),adjust='qfq'),{'日期':'date','收盘':'close'})
     pe=clean(ak.stock_zh_valuation_baidu(symbol=code,indicator='市盈率(TTM)',period='全部'),{'date':'date','value':'pe'})
     return finish(combine(p,pe,bond()))
 def chart(x,title):

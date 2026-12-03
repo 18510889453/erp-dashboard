@@ -13,6 +13,32 @@ import pandas as pd
 def codes(text):
     return list(dict.fromkeys(re.findall(r'(?<!\d)\d{6}(?!\d)', text)))
 
+# Independent stock-name lookup; no Streamlit UI inside cached functions.
+FALLBACK_NAMES = {'600519':'贵州茅台','601398':'工商银行','300750':'宁德时代','002594':'比亚迪','688981':'中芯国际','601318':'中国平安','601899':'紫金矿业','600036':'招商银行','000333':'美的集团','600900':'长江电力'}
+
+def parse_names(frame):
+    for c,n in [('code','name'),('代码','名称'),('证券代码','证券简称'),('A股代码','A股简称')]:
+        if c in frame.columns and n in frame.columns:
+            result={}
+            for code,name in frame[[c,n]].dropna().itertuples(index=False,name=None):
+                code=str(code).strip().removesuffix('.0').zfill(6)
+                name=str(name).strip()
+                if re.fullmatch(r'\d{6}',code) and name: result[code]=name
+            return result
+    return {}
+
+@st.cache_data(ttl=86400,show_spinner=False)
+def stock_names():
+    names={}
+    for api,kwargs in [('stock_info_a_code_name',{}),('stock_info_sh_name_code',{'symbol':'主板A股'}),('stock_info_sh_name_code',{'symbol':'科创板'}),('stock_info_sz_name_code',{'symbol':'A股列表'}),('stock_info_bj_name_code',{})]:
+        try:
+            found=parse_names(getattr(ak,api)(**kwargs))
+            names.update(found)
+            if api=='stock_info_a_code_name' and len(found)>=5000: break
+        except Exception:
+            continue
+    return {**FALLBACK_NAMES,**names},len(names)
+
 def clean(raw, mapping):
     x=raw[list(mapping)].rename(columns=mapping).copy()
     x['date']=pd.to_datetime(x.date.astype(str),errors='coerce').dt.normalize()
@@ -202,7 +228,7 @@ def with_progress(fetch):
         bar.empty()
         raise
 
-st.markdown('### 股债性价比 V5.5.1')
+st.markdown('### 股债性价比 V5.5.3')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 mode=st.radio('功能',['大盘','个股','批量导入','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
@@ -255,12 +281,14 @@ def main():
                 table=saved[1]
                 order=st.selectbox('排序',['原完成顺序','ERP','历史分位'])
                 if order in table.columns: table=table.sort_values(order,ascending=False,na_position='last')
-                names={'600519':'贵州茅台','601398':'工商银行','300750':'宁德时代','002594':'比亚迪','688981':'中芯国际','601318':'中国平安'}
+                with st.spinner('正在加载股票名称库（首次查询可能稍慢）'):
+                    names, name_count=stock_names()
+                if name_count<5000: st.caption(f'在线名称库获取 {name_count} 条，未匹配名称显示为股票代码。')
                 table=table.reset_index(drop=True).copy()
-                table.insert(0,'名称',table['代码'].map(names).fillna(''))
+                table.insert(0,'名称',table['代码'].map(names).fillna(table['代码']))
                 histories=saved[2]
                 st.caption(f'成功 {len(histories)}/{len(pool)} 只｜耗时 {saved[3]:.1f} 秒｜点击表格行查看走势图')
-                display=table.copy()
+                display=table[[c for c in ['名称','ERP','历史分位','代码','日期','状态'] if c in table]].copy()
                 for col in ['ERP','历史分位']:
                     if col in display: display[col]=display[col].map(lambda v:f'{v:.2f}%' if pd.notna(v) else '—')
                 event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='batch_table_'+order+'_'+','.join(pool))

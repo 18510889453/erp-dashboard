@@ -236,6 +236,40 @@ def show(x,title,years):
     summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
     with st.expander('导出数据'):
         st.download_button('下载 CSV',x.to_csv().encode('utf-8-sig'),'data.csv')
+def market_dashboard(x):
+    valid=x.dropna(subset=['erp'])
+    a=valid.iloc[-1]
+    prev=valid.iloc[-2] if len(valid)>1 else None
+    age=(pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-a.name).days
+    def fmt(v,suffix=''):
+        return f'{v:.2f}{suffix}' if pd.notna(v) and np.isfinite(v) else '样本不足'
+    def delta(key):
+        if prev is None or not np.isfinite(a[key]) or not np.isfinite(prev[key]): return None
+        return f'{a[key]-prev[key]:+.2f} 个百分点'
+    st.markdown('#### 市场温度仪表盘')
+    c=st.columns(2)
+    c[0].metric('大盘ERP',fmt(a.erp,'%'),delta('erp'),delta_color='off')
+    c[1].metric('历史分位',fmt(a['rank'],'%'),delta('rank'),delta_color='off')
+    c=st.columns(2)
+    c[0].metric('中证全指 PE-TTM',fmt(a.pe,' 倍'))
+    c[1].metric('10年期国债收益率',fmt(a.bond,'%'))
+    if age>7: st.warning('共同数据日距今超过7天，暂停估值信号。')
+    elif not np.isfinite(a.z): st.info('历史样本不足或标准差为零，暂无正式信号。')
+    else:
+        state='机会观察区' if a.z>=1 else '风险观察区' if a.z<=-1 else '正常估值区'
+        st.markdown('**当前状态：'+state+'**')
+        z=float(a.z)
+        f=go.Figure(go.Indicator(mode='gauge+number',value=max(-3,min(3,z)),number={'suffix':' σ','valueformat':'.2f'},gauge={'axis':{'range':[-3,3],'tickvals':[-3,-2,-1,0,1,2,3]},'bar':{'color':'#555555'},'steps':[{'range':[-3,-1],'color':'#739acb'},{'range':[-1,1],'color':'#dddddd'},{'range':[1,3],'color':'#dba3ad'}]}))
+        f.update_layout(height=220,margin=dict(l=30,r=30,t=20,b=15),font=dict(size=16))
+        st.plotly_chart(f,use_container_width=True,config={'displayModeBar':False})
+        st.caption(f'实际标准差偏离：{z:+.2f}σ；仪表显示范围为 -3 至 +3σ。')
+    c=st.columns(2)
+    c[0].metric('此前10年ERP均值',fmt(a['mean'],'%'))
+    c[1].metric('历史标准差',fmt(a['std'],' 个百分点'))
+    st.caption('共同数据日：'+date_label(a.name)+'｜上一有效数据日：'+(date_label(prev.name) if prev is not None else '无'))
+    st.caption('数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')+'｜不含当日数据；分位变化并非收益率。')
+    st.caption('仪表以此前10年ERP均值及标准差为依据，历史分位不是上涨概率。')
+
 def with_progress(fetch):
     bar=st.progress(0,text='准备查询（可能使用缓存）')
     try:
@@ -386,7 +420,7 @@ def watch_page(years):
     else: st.warning('该股票本次未获取有效行情，可手动刷新。')
 
 init_watch()
-st.markdown('### 股债性价比 V5.8.1')
+st.markdown('### 股债性价比 V5.9')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 mode=st.radio('功能',['大盘','个股','批量导入','我的自选','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
@@ -399,7 +433,10 @@ def main():
     try:
         if mode=='大盘':
             st.caption('中证全指盈利收益率（100/PE-TTM）－中国10年期国债收益率；对照上证指数')
-            show(with_progress(market),'上证指数',years)
+            x=with_progress(market)
+            market_dashboard(x)
+            st.markdown('#### 上证指数与ERP历史走势')
+            show(x,'上证指数',years)
         elif mode=='个股':
             code=st.text_input('输入六位股票代码',max_chars=6)
             adjust=st.selectbox('价格口径',['','qfq','hfq'],format_func=lambda v:{'':'不复权','qfq':'前复权','hfq':'后复权'}[v])

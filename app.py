@@ -60,6 +60,12 @@ def excel_bytes(frame, include_index=False, percent_points=(), ratios=()):
 def export_buttons(frame, filename, include_index=False, percent_points=None, ratios=(), identity=None, request_id=None):
     frame=frame.copy()
     if identity is not None:
+        actual=frame.attrs.get('stock_code') or frame.attrs.get('index_code') or ('market:000985' if identity=='market:000985' else None)
+        if actual!=identity or not request_id:
+            st.error('导出身份校验失败，已禁止下载'); return
+        if frame.empty or not frame.index.is_monotonic_increasing:
+            st.error('导出数据为空或日期无序'); return
+    if identity is not None:
         frame.insert(0,'数据集身份',identity)
         frame.insert(1,'请求编号',request_id)
         frame.insert(2,'价格口径',frame.attrs.get('adjust','指数点位'))
@@ -1010,7 +1016,10 @@ def security_history(kind,code):
 def index_valuation(code):
     p=security_history('idx',code)
     report_stage(85,'获取指数估值及国债')
-    raw=index_data(code)
+    try: raw=index_data(code)
+    except Exception as e:
+        if code.startswith('399'): raise ValueError('国证指数估值尚无已验证接口；中证尝试：'+str(e)) from e
+        raise
     pe=clean(raw,{'日期':'date','滚动市盈率':'pe'})
     x=finish(combine(p.reset_index(),pe,bond()))
     x.attrs.update(price_source=p.attrs.get('price_source','未知'),valuation_source='中证指数',adjust='指数点位',index_code=code)
@@ -1070,10 +1079,12 @@ def finance_number(series, field, column):
 def finance_normalize(raw):
     d=next((c for c in ['REPORT_DATE','报告期','报告日期','日期','报告时间'] if c in raw),None)
     if d is None: raise ValueError('缺少报告期字段')
+    field_columns={}
     out=pd.DataFrame(index=pd.to_datetime(raw[d].astype(str),errors='coerce').dt.normalize().to_numpy())
     for k,aliases in FIN_FIELDS.items():
         c=next((a for a in aliases if a in raw and raw[a].notna().any()),None)
         if c is not None:
+            field_columns[k]=c
             out[k]=(pd.to_datetime(raw[c],errors='coerce') if k=='披露日期' else finance_number(raw[c],k,c)).to_numpy()
     if {'收入','营业成本'}<=set(out):
         derived=100*(out['收入']-out['营业成本'])/out['收入'].where(out['收入']>0)
@@ -1086,6 +1097,7 @@ def finance_normalize(raw):
     if '披露日期' in out: out=out.loc[out['披露日期'].isna() | (out['披露日期']<=today)]
     out=out.sort_index(); out=out.loc[~out.index.duplicated(keep='last')]
     if out.empty or not any(k in out and out[k].notna().any() for k in FIN_FIELDS if k!='披露日期'): raise ValueError('无可识别财务指标')
+    out.attrs['field_columns']=field_columns
     return out
 
 @st.cache_data(ttl=86400,show_spinner=False)
@@ -1093,10 +1105,10 @@ def finance_fetch(code,full=False):
     symbol=('SH' if code.startswith('6') else 'BJ' if code.startswith(('4','8','92')) else 'SZ')+code
     attempts=[]; frames=[]
     sources=[('东方财富指标','stock_financial_analysis_indicator_em',dict(symbol=symbol,indicator='按报告期')),('同花顺摘要','stock_financial_abstract_ths',dict(symbol=code,indicator='按报告期')),('新浪指标','stock_financial_analysis_indicator',dict(symbol=code,start_year=str(pd.Timestamp.now().year-11)))]
-    if full: sources += [('东方财富利润表','stock_profit_sheet_by_report_em',dict(symbol=symbol)),('东方财富资产负债表','stock_balance_sheet_by_report_em',dict(symbol=symbol)),('东方财富现金流量表','stock_cash_flow_sheet_by_report_em',dict(symbol=symbol))]
+    sources += [('东方财富利润表','stock_profit_sheet_by_report_em',dict(symbol=symbol)),('东方财富资产负债表','stock_balance_sheet_by_report_em',dict(symbol=symbol)),('东方财富现金流量表','stock_cash_flow_sheet_by_report_em',dict(symbol=symbol))]
     for i,(name,api,kw) in enumerate(sources):
-        if i in (1,2) and frames and not full:
-            f=frames[0][1]
+        if i>=1 and frames and not full:
+            f=max(frames,key=lambda pair:(pair[1].index.max(),int(pair[1].iloc[-1].notna().sum())))[1]
             if all(k in f and pd.notna(f.iloc[-1].get(k)) for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率','净资产','合并净利润']) and (pd.Timestamp.now().normalize()-f.index[-1]).days<=190: break
         # Cached function must not mutate external Streamlit elements.
         try:
@@ -1105,16 +1117,12 @@ def finance_fetch(code,full=False):
     if not frames: raise ValueError('；'.join(attempts))
     # Keep each provider's report intact; do not mix different providers in ratios.
     name,f=max(frames,key=lambda pair:(pair[1].index.max(),int(pair[1].iloc[-1].notna().sum())))
-    if full:
-        em=[(n,z) for n,z in frames if n.startswith('东方财富')]
-        if em:
-            name,f=em[0]; f=f.copy()
-            for n,z in em[1:]: f=f.combine_first(z)
-            if {'总资产','总负债'}<=set(f):
-                d=100*f['总负债']/f['总资产'].where(f['总资产']>0); f['负债率']=f.get('负债率',d).combine_first(d)
-            if {'收入','营业成本'}<=set(f):
-                d=100*(f['收入']-f['营业成本'])/f['收入'].where(f['收入']>0); f['毛利率']=f.get('毛利率',d).combine_first(d)
-            name='东方财富（指标及可用报表）'
+    # Do not merge different disclosure versions or unknown report scopes.
+    # Prefer the latest coherent report with most core fields, not an incomplete EM frame.
+    core=['收入','归母利润','ROE','毛利率','经营现金流','负债率','净资产','合并净利润']
+    name,f=max(frames,key=lambda pair:(pair[1].index.max(),sum(pd.notna(pair[1].iloc[-1].get(k)) for k in core)))
+    f=f.copy()
+    f.attrs['field_sources']={k:name+' / '+v for k,v in f.attrs.get('field_columns',{}).items()}
     f.attrs.update(storage_status=name,attempts=attempts,stock_code=code,full=full); return f
 
 def finance_scores(f,ordinary=False):
@@ -1185,7 +1193,8 @@ def finance_panel(code):
     except Exception as e: st.warning('财报暂不可用：'+str(e)[:400]); return {},{}
     if f.attrs.get('stock_code')!=code or f.attrs.get('full')!=full:
         st.error('财报身份或查询模式不一致，已停止展示'); return {},{}
-    a=f.iloc[-1]; st.caption('财报证券：'+code); st.caption('报告期：'+date_label(a.name)+'｜来源：'+f.attrs['storage_status'])
+    a=f.iloc[-1]; st.caption('财报状态：已返回；核心字段 '+str(sum(pd.notna(a.get(k)) for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率']))+'/6；缺项不评分'); st.caption('财报证券：'+code); st.caption('报告期：'+date_label(a.name)+'｜来源：'+f.attrs['storage_status'])
+    st.caption('营业总收入：'+(f"{a['营业总收入']/1e8:.2f}亿元" if pd.notna(a.get('营业总收入')) else '暂无数据'))
     st.caption('披露日期：'+(date_label(a['披露日期']) if pd.notna(a.get('披露日期')) else '未取得；不可用于历史评分回测'))
     for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率']:
         v=a.get(k,np.nan); st.metric(('年度ROE' if a.name.month==12 and a.name.day==31 else '报告期累计ROE') if k=='ROE' else k,('暂无数据' if pd.isna(v) else f'{v:.2f}%' if k in ['ROE','毛利率','负债率'] else f'{v/1e8:.2f}亿元'))
@@ -1211,7 +1220,7 @@ def finance_panel(code):
     for risk in risks: st.warning(risk)
     st.caption('未发现上述风险不代表没有风险；毛利率行业对比、质押及审计风险尚未评分。')
     with st.expander('财报明细、来源与评分标准'):
-        st.write(f.attrs.get('attempts',[])); st.dataframe(f.sort_index(ascending=False)); st.caption('收入增长≥20/10/5/0%得6/5/4/3分，下降不足10%得1分，否则0。盈利增长≥30/15/5/0%得6/5/4/3分，下降不足20%得1分，否则0。扭亏5分；亏损收窄≥50/20/大于0%得3/2/1分；扩大或由盈转亏0分。亏损期间经营现金流为正1分，否则0分。年度ROE≥20/15/10/5/0%得6/5/4/3/1分。现金流/利润≥100/80/50/0%得4/3/2/1分。连续三年盈利且增长4分，否则按盈利年数。负债率≤40/60/75%得3/2/1分，否则0。流动/速动比率≥1.5/1得2分，≥1/0.5得1分，否则0。商誉/净资产≤10/30%得2/1分，否则0。规则未经回测。')
+        st.write(f.attrs.get('attempts',[])); st.write('字段来源（未核实披露版本，不跨报表拼接）',f.attrs.get('field_sources',{})); st.dataframe(f.sort_index(ascending=False)); st.caption('收入增长≥20/10/5/0%得6/5/4/3分，下降不足10%得1分，否则0。盈利增长≥30/15/5/0%得6/5/4/3分，下降不足20%得1分，否则0。扭亏5分；亏损收窄≥50/20/大于0%得3/2/1分；扩大或由盈转亏0分。亏损期间经营现金流为正1分，否则0分。年度ROE≥20/15/10/5/0%得6/5/4/3/1分。现金流/利润≥100/80/50/0%得4/3/2/1分。连续三年盈利且增长4分，否则按盈利年数。负债率≤40/60/75%得3/2/1分，否则0。流动/速动比率≥1.5/1得2分，≥1/0.5得1分，否则0。商誉/净资产≤10/30%得2/1分，否则0。规则未经回测。')
     return scores,values
 
 
@@ -1852,7 +1861,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.3')
+st.markdown('### 股债性价比 ✨ V7.1.4')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1873,6 +1882,7 @@ def event_stats(r):
 
 def research_page(years):
     st.subheader('ERP历史回测')
+    st.warning('研究性回测：尚无完整历史时点PE版本、披露修订、当时可用复权因子及交易日历；固定序列复算通过不代表已消除未来信息风险。')
     target=st.radio('回测对象',['大盘','个股'],horizontal=True,key='bt_target')
     code=''
     if target=='个股':
@@ -2126,6 +2136,7 @@ if st.session_state.get(primary_key) not in PRIMARY:
 primary=st.session_state[primary_key]
 def choose_nav(key,value):
     st.session_state[key]=value
+    st.session_state['result_generation']=st.session_state.get('result_generation',0)+1
 
 def nav_button(option,key,state_key,active,arrow=''):
     st.button(f'{JELLY_FACES[option]} {option}{arrow}',key=key,type='primary' if active else 'secondary',on_click=choose_nav,args=(state_key,option),use_container_width=True)
@@ -2183,9 +2194,9 @@ def main():
             st.markdown('#### 上证指数与ERP历史走势')
             show(x,'上证指数',years)
         elif mode=='ETF与指数':
-            kind=st.radio('品种',['ETF','指数'],horizontal=True)
+            kind=st.radio('品种',['ETF','指数'],horizontal=True,key='typed_kind')
             catalog=ETF_NAMES if kind=='ETF' else INDEX_NAMES
-            choice=st.selectbox('常用品种',['']+list(catalog),format_func=lambda c:catalog.get(c,'手动输入代码'))
+            choice=st.selectbox('常用品种',['']+list(catalog),format_func=lambda c:catalog.get(c,'手动输入代码'),key='typed_choice')
             code=choice or st.text_input('六位证券代码',key='typed_query')
             if re.fullmatch(r'\d{6}',code): security_panel(('etf:' if kind=='ETF' else 'idx:')+code,years)
         elif mode=='个股':
@@ -2200,7 +2211,7 @@ def main():
                     st.caption(f'找到 {len(matches)} 只匹配股票'+('，显示前100只' if len(matches)>100 else ''))
                     code=st.selectbox('选择股票',matches[:100],index=None,placeholder='请选择要查询的股票',format_func=lambda c:f'{names[c]} ({c})',key='single_match_'+query) or ''
                 else: st.info('未找到匹配股票，请尝试其他名称或六位代码。')
-            adjust=st.selectbox('价格口径',['','qfq','hfq'],format_func=lambda v:{'':'不复权','qfq':'前复权','hfq':'后复权'}[v])
+            adjust=st.selectbox('价格口径',['','qfq','hfq'],format_func=lambda v:{'':'不复权','qfq':'前复权','hfq':'后复权'}[v],key='single_adjust')
             deep=st.radio('查询模式',['极速','深度'],horizontal=True,key='single_query_mode')=='深度'
             if code and codes(code)==[code]:
                 try:
@@ -2280,7 +2291,9 @@ def main():
                 for col in ['ERP','历史ERP','历史分位']:
                     if col in display: display[col]=display[col].map(lambda v:f'{v:.2f}%' if pd.notna(v) else '—')
                 event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='batch_table_'+order+'_'+','.join(pool))
-                export_buttons(table,'pool')
+                export_table=table.copy()
+                export_table.insert(0,'批次编号',hashlib.sha256(str((saved[0],saved[3],saved[1].to_json())).encode()).hexdigest()[:16])
+                export_buttons(export_table,'pool')
                 if histories:
                     if st.button('★ 收藏全部查询成功的股票',key='batch_favorite_all'):
                         change_favorites(add=list(histories)); st.rerun()
@@ -2309,8 +2322,20 @@ def main():
         else:
             research_page(years)
     except Exception as e: st.error('数据获取或计算失败，没有使用模拟行情。'); st.code(str(e))
-with st.container(key="result_page_"+hashlib.sha256(str((mode,st.session_state.get("single_name_query"),st.session_state.get("single_query_mode"),st.session_state.get("typed_query"))).encode()).hexdigest()[:16]):
-    main()
+# Stable outer slot; clear old result tree before any network request.
+# CSS additionally hides stale keyed result containers during Streamlit reconciliation.
+result_signature=(mode,st.session_state.get('single_name_query'),st.session_state.get('single_adjust'),st.session_state.get('single_query_mode'),st.session_state.get('typed_kind'),st.session_state.get('typed_choice'),st.session_state.get('typed_query'),st.session_state.get('batch_code_text'))
+if st.session_state.get('result_signature')!=result_signature or refresh_all:
+    st.session_state['result_generation']=st.session_state.get('result_generation',0)+1
+    st.session_state['result_signature']=result_signature
+result_generation=st.session_state.get('result_generation',0)
+result_key=f'result_page_{result_generation}'
+st.markdown(f'<style>[class*="st-key-result_page_"]:not(.st-key-{result_key}) {{display:none!important; pointer-events:none!important;}}</style>',unsafe_allow_html=True)
+result_slot=st.empty()
+result_slot.empty()
+with result_slot.container():
+    with st.container(key=result_key):
+        main()
 st.caption('ERP图上方有颜色图例。日频数据，不是买卖指令。')
 with st.expander('数据来源与使用说明'):
     st.caption('来源：原始API直连及AKShare备用：中证指数、新浪、腾讯、东方财富、百度股市通、乐咕乐股及国债收益率。为防止旧组件残留，取消定时局部刷新；使用立即刷新。滚动参考线仅使用此前10年数据，大盘至少252个有效样本；个股120至251个此前样本仅供参考，252个起才显示正式观察区。')

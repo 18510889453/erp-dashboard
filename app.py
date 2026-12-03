@@ -52,6 +52,7 @@ def rank(s, minimum=252):
 def combine(price,pe,bond,pb=None):
     x=price.merge(pe,on='date',how='left').merge(bond,on='date',how='left').sort_values('date').set_index('date')
     if pb is not None: x=x.join(pb.set_index('date'),how='left')
+    x.attrs['bond_source']=bond.attrs.get('bond_source','未知')
     x['pe']=x.pe.where(x.pe>0); x['bond']=x.bond.where(x.bond.between(-5,20)); x['erp']=100/x.pe-x.bond
     x['rank']=rank(x.erp); x['pe_rank']=rank(x.pe)
     if 'pb' in x: x['pb_rank']=rank(x.pb.where(x.pb>0))
@@ -101,7 +102,17 @@ html, body, [data-testid="stAppViewContainer"] {font-size:18px;}
 START='20130101' 
 @st.cache_data(ttl=3600,show_spinner=False)
 def bond():
-    return clean(ak.bond_zh_us_yield_em(start_date=START),{'日期':'date','中国国债收益率10年':'bond'})
+    errors=[]
+    for label,names,kwargs,mapping in [
+        ('东方财富',['bond_zh_us_yield_em','bond_zh_us_rate'],{'start_date':START},{'日期':'date','中国国债收益率10年':'bond'}),
+        ('新浪国债',['bond_gb_zh_sina'],{'symbol':'中国10年期国债'},{'date':'date','close':'bond'})]:
+        try:
+            x=clean(call_api(names,**kwargs),mapping); x=x[x.bond.between(-5,20)]
+            if x.empty: raise ValueError('无有效收益率')
+            x.attrs['bond_source']=label
+            return x
+        except Exception as e: errors.append(label+': '+str(e)[:100])
+    raise RuntimeError('国债接口失败：'+'；'.join(errors))
 @st.cache_data(ttl=900,show_spinner=False)
 def index_data(code):
     raw=ak.index_hist_csindex(symbol=code,start_date=START,end_date=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d'))
@@ -125,16 +136,13 @@ def finish(x,individual=False):
     x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')
     return x
 def call_api(names, **kwargs):
+    errors=[]
     for name in names:
-        fn=getattr(ak,name,None)
-        if callable(fn):
-            for attempt in range(2):
-                try:
-                    return fn(**kwargs)
-                except Exception:
-                    if attempt == 0: time.sleep(1)
-                    else: raise
-    raise RuntimeError('当前 AKShare 版本缺少接口：'+str(names))
+        try:
+            fn=getattr(ak,name,None)
+            if callable(fn): return fn(**kwargs)
+        except Exception as e: errors.append(name+': '+str(e)[:100])
+    raise RuntimeError('接口不可用：'+'；'.join(errors or names))
 
 @st.cache_resource
 def source_preferences():
@@ -147,7 +155,7 @@ def stock_price(code,adjust=""):
     errors=[]
     sources = [
         ('东方财富',['stock_zh_a_hist_em','stock_zh_a_hist'],dict(symbol=code,period='daily',start_date=START,end_date=end,adjust=adjust),{'日期':'date','收盘':'close'}),
-        ('新浪',['stock_zh_a_daily_sina','stock_zh_a_daily'],dict(symbol=symbol,start_date=START,end_date=end,adjust=adjust),{'date':'date','close':'close'}),
+        ('新浪',['stock_zh_a_hist_sina','stock_zh_a_daily_sina','stock_zh_a_daily'],dict(symbol=symbol,start_date=START,end_date=end,adjust=adjust),{'date':'date','close':'close'}),
         ('腾讯',['stock_zh_a_hist_tx'],dict(symbol=symbol,start_date=START,end_date=end,adjust=adjust),{'date':'date','close':'close'})]
     preferences, lock = source_preferences()
     with lock: preferred = preferences.get(code)
@@ -166,6 +174,8 @@ def stock_price(code,adjust=""):
 def valuation(code,label,day):
     if label=='百度股市通':
         return clean(call_api(['stock_zh_valuation_baidu'],symbol=code,indicator='市盈率(TTM)',period='全部'),{'date':'date','value':'pe'})
+    if label=='乐咕乐股':
+        return clean(call_api(['stock_a_indicator_lg','stock_a_valuation_lg'],symbol=code),{'trade_date':'date','pe_ttm':'pe'})
     return clean(call_api(['stock_value_em'],symbol=code),{'数据日期':'date','PE(TTM)':'pe'})
 
 @st.cache_data(ttl=900,show_spinner=False)
@@ -177,7 +187,7 @@ def stock(code,adjust="",_shared_bond=None):
         candidates=[]
         errors=[]
         day=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y-%m-%d')
-        for label in ['百度股市通','东方财富估值']:
+        for label in ['百度股市通','东方财富估值','乐咕乐股']:
             try:
                 pe=valuation(code,label,day)
                 trial=finish(combine(p,pe,bond() if _shared_bond is None else _shared_bond),individual=True)
@@ -354,6 +364,71 @@ def favorite_button(code,key):
         change_favorites(remove=[code] if exists else [],add=[] if exists else [code])
         st.rerun()
 
+def monitor_data(pool, refresh=False, interval=3600):
+    day=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d')
+    saved=st.session_state.get('watch_result')
+    if refresh or saved is None or saved[0]!=pool or saved[1]!=day or len(saved)<5 or time.time()-saved[4]>=interval:
+        progress=st.progress(0,text='准备更新自选股')
+        shared=bond(); histories={}; rows=[]
+        def fetch(c):
+            try:
+                x=stock(c,_shared_bond=shared); a=x.dropna(subset=['erp']).iloc[-1]
+                prev=x.dropna(subset=['erp']).iloc[:-1]
+                b=prev.iloc[-1] if len(prev) else None
+                return c,x,{'代码':c,'ERP':a.erp,'历史分位':a['rank'],'ERP日变化':a.erp-b.erp if b is not None else np.nan,'分位日变化':a['rank']-b['rank'] if b is not None else np.nan,'日期':date_label(a.name),'状态':'成功'}
+            except Exception as e:
+                return c,None,{'代码':c,'状态':str(e)[:120]}
+        with ThreadPoolExecutor(max_workers=min(5,len(pool))) as executor:
+            for i,f in enumerate(as_completed([executor.submit(fetch,c) for c in pool]),1):
+                c,x,row=f.result(); rows.append(row)
+                if x is not None: histories[c]=x
+                progress.progress(i/len(pool),text=f'已完成 {i}/{len(pool)}')
+        saved=(pool,day,pd.DataFrame(rows),histories,time.time())
+        st.session_state['watch_result']=saved
+    return saved
+
+def alert_rows(histories, threshold, today):
+    rows=[]
+    for code,x in histories.items():
+        v=x.dropna(subset=['erp']); a=v.iloc[-1]; b=v.iloc[-2] if len(v)>1 else None
+        age=(today-pd.Timestamp(a.name).normalize()).days
+        r=a.get('rank',np.nan); n=a.get('prior_count',0)
+        delta=a.erp-b.erp if b is not None else np.nan
+        if age>7 or age<0: state='数据日期异常或过期'
+        elif n<252 or not np.isfinite(r): state='历史样本不足'
+        elif np.isfinite(delta) and abs(delta)>=1.5: state='ERP突变，待核验'
+        elif r>=threshold:
+            level=95 if r>=95 else 90 if r>=90 else 80
+            crossed=b is not None and b.get('prior_count',0)>=252 and np.isfinite(b.get('rank',np.nan)) and b['rank']<threshold
+            state=f'{level}%观察区'+(' · 新达到门槛' if crossed else ' · 已达到门槛')
+        else: state='未达到门槛'
+        rows.append({'代码':code,'ERP':a.erp,'历史分位':r,'ERP变化':delta,'数据日期':date_label(a.name),'监控状态':state})
+    return rows
+
+def alert_page(years):
+    st.subheader('自选股估值预警')
+    st.caption('仅在本页面打开且连接正常时自动检查；不发送后台通知。分位不是上涨概率。')
+    pool=favorites()
+    if not pool: st.info('请先收藏股票。'); return
+    threshold=st.radio('预警门槛',[80,90,95],index=1,horizontal=True,format_func=lambda n:f'{n}%',key='alert_threshold')
+    auto=st.checkbox('自动检查（约每60分钟）',value=True,key='alert_auto')
+    refresh=st.button('立即检查',key='alert_refresh')
+    saved=monitor_data(pool,refresh,3600 if auto else float('inf')) if auto or refresh or not st.session_state.get('watch_result') or st.session_state['watch_result'][0]!=pool else st.session_state['watch_result']
+    today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
+    rows=alert_rows(saved[3],threshold,today)
+    names,_=stock_names()
+    for c in pool:
+        if c not in saved[3]: rows.append({'代码':c,'监控状态':'查询失败'})
+    table=pd.DataFrame(rows); table.insert(0,'名称',table['代码'].map(names).fillna(table['代码']))
+    hits=table['监控状态'].str.contains('观察区')
+    st.metric('达到门槛的股票',int(hits.sum()))
+    st.caption('最近检查（北京时间）：'+pd.Timestamp(saved[4],unit='s',tz='UTC').tz_convert('Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')+'；成功 '+str(len(saved[3]))+'/'+str(len(pool)))
+    for _,row in table[hits].iterrows(): st.write(f"**{row['名称']}** · {row['历史分位']:.2f}% · {row['监控状态']}")
+    st.dataframe(table,hide_index=True,column_config={k:st.column_config.NumberColumn(format='%.2f') for k in ['ERP','历史分位','ERP变化']})
+    st.caption('ERP变化单位：百分点；相邻有效日期变化达到1.5个百分点时暂停估值提示。超过7天未更新或此前样本不足252个时不发估值提示。')
+    code=st.selectbox('查看股票走势',pool,format_func=lambda c:f'{names.get(c,c)} ({c})',key='alert_detail')
+    if code in saved[3]: show(saved[3][code],names.get(code,code),years)
+
 def watch_page(years):
     pool=favorites()
     st.caption('浏览器存储可用时自动保存收藏；若不可用，请保存带收藏参数的网址并导出备份。关闭网页后不会后台运行。')
@@ -370,27 +445,8 @@ def watch_page(years):
             except Exception: st.error('备份格式无效')
     if not pool:
         st.info('暂无自选股，请从个股或批量查询添加。'); return
-    day=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d')
-    saved=st.session_state.get('watch_result')
     refresh=st.button('刷新自选行情',key='watch_refresh')
-    if refresh or saved is None or saved[0]!=pool or saved[1]!=day:
-        progress=st.progress(0,text='准备更新自选股')
-        shared=bond(); histories={}; rows=[]
-        def fetch(c):
-            try:
-                x=stock(c,_shared_bond=shared); a=x.dropna(subset=['erp']).iloc[-1]
-                prev=x.dropna(subset=['erp']).iloc[:-1]
-                b=prev.iloc[-1] if len(prev) else None
-                return c,x,{'代码':c,'ERP':a.erp,'历史分位':a['rank'],'ERP日变化':a.erp-b.erp if b is not None else np.nan,'分位日变化':a['rank']-b['rank'] if b is not None else np.nan,'日期':date_label(a.name),'状态':'成功'}
-            except Exception as e:
-                return c,None,{'代码':c,'状态':str(e)[:120]}
-        with ThreadPoolExecutor(max_workers=min(5,len(pool))) as executor:
-            for i,f in enumerate(as_completed([executor.submit(fetch,c) for c in pool]),1):
-                c,x,row=f.result(); rows.append(row)
-                if x is not None: histories[c]=x
-                progress.progress(i/len(pool),text=f'已完成 {i}/{len(pool)}')
-        saved=(pool,day,pd.DataFrame(rows),histories)
-        st.session_state['watch_result']=saved
+    saved=monitor_data(pool,refresh)
     names,_=stock_names(); table=saved[2].copy(); histories=saved[3]
     table.insert(0,'名称',table['代码'].map(names).fillna(table['代码']))
     table['分组']=table['代码'].map(data)
@@ -506,7 +562,7 @@ def compare_page(years):
 
 
 init_watch()
-st.markdown('### 股债性价比 V6.2')
+st.markdown('### 股债性价比 V6.3.1')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
@@ -666,13 +722,21 @@ def research_page(years):
 
 @st.cache_data(ttl=900,show_spinner=False)
 def market_snapshot():
-    raw=ak.stock_zh_a_spot_em()
-    required=['代码','名称','市盈率-动态']
-    if not set(required).issubset(raw.columns): raise ValueError('全市场行情缺少动态市盈率字段')
-    x=raw[required].copy(); x['代码']=x['代码'].astype(str).str.zfill(6)
-    x=x[x['代码'].str.fullmatch(r'\d{6}')].drop_duplicates('代码')
-    x['市盈率-动态']=pd.to_numeric(x['市盈率-动态'],errors='coerce')
-    return x, pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')
+    errors=[]
+    for label,apis in [('东方财富',['stock_zh_a_spot_em']),('腾讯',['stock_zh_a_spot_tx']),('新浪',['stock_zh_a_spot_sina','stock_zh_a_spot'])]:
+        try:
+            raw=call_api(apis)
+            c=next(k for k in ['代码','股票代码','code','symbol'] if k in raw)
+            n=next(k for k in ['名称','股票名称','name'] if k in raw)
+            pe=next(k for k in ['市盈率-动态','市盈率(TTM)','市盈率（TTM）','PE(TTM)','市盈率-TTM','市盈率TTM','市盈率'] if k in raw)
+            x=raw[[c,n,pe]].copy(); x.columns=['代码','名称','市盈率-动态']
+            x['代码']=x['代码'].astype(str).str.replace(r'^(sh|sz|bj)','',regex=True,case=False).str.zfill(6)
+            x=x[x['代码'].str.fullmatch(r'\d{6}')].drop_duplicates('代码')
+            x['市盈率-动态']=pd.to_numeric(x['市盈率-动态'],errors='coerce')
+            if not x['市盈率-动态'].gt(0).any(): raise ValueError('无有效市盈率')
+            return x,pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S'),label+' '+pe+' 初筛'
+        except Exception as e: errors.append(label+': '+str(e)[:100])
+    raise RuntimeError('；'.join(errors))
 
 def screen_candidates(raw, rate, minimum, exclude_st, limit):
     x=raw.copy(); x=x[np.isfinite(x['市盈率-动态']) & (x['市盈率-动态']>0)].copy()
@@ -682,17 +746,38 @@ def screen_candidates(raw, rate, minimum, exclude_st, limit):
 
 def screen_page(years):
     st.subheader('全市场ERP选股器')
-    st.caption('第一步使用全市场动态市盈率快速初筛（不是PE-TTM）；第二步查询候选股票真实历史PE-TTM及同日国债收益率。初筛可能遗漏符合正式条件的股票。')
+    st.caption('第一步使用行情源提供的市盈率快速初筛（口径见来源）；第二步查询候选股票真实历史PE-TTM及同日国债收益率。初筛可能遗漏符合正式条件的股票。')
     minimum=st.number_input('最低ERP（%）',value=3.,step=.5,key='screen_min')
     percentile=st.slider('最低历史分位（%）',0,100,80,5,key='screen_pct')
     with st.expander('高级设置'):
         limit=st.selectbox('最多核验候选数量',[10,20,30],index=1,key='screen_limit')
         exclude=st.checkbox('排除ST及退市标记股票',value=True,key='screen_st')
+    fallback=st.checkbox('行情接口失败时，允许按股票名单抽样核验（非全市场筛选）',value=True,key='screen_fallback')
     if st.button('开始全市场筛选',key='screen_run'):
+        st.session_state.pop('screen_result',None)
         with st.spinner('获取全市场行情及国债数据'):
-            raw,stamp=market_snapshot(); shared=bond(); valid=shared.dropna(subset=['bond']).sort_values('date'); valid=valid[valid.bond.between(-5,20)]
+            shared=bond(); st.caption('国债来源：'+shared.attrs.get('bond_source','未知')); valid=shared.dropna(subset=['bond']).sort_values('date'); valid=valid[valid.bond.between(-5,20)]
             if valid.empty: raise ValueError('无有效国债收益率')
-            b=valid.iloc[-1]; candidates=screen_candidates(raw,float(b.bond),minimum,exclude,limit)
+            b=valid.iloc[-1]
+            try:
+                raw,stamp,source=market_snapshot()
+                if raw.empty or not raw['市盈率-动态'].gt(0).any(): raise ValueError('无有效动态市盈率')
+                candidates=screen_candidates(raw,float(b.bond),minimum,exclude,limit)
+            except Exception as e:
+                if not fallback:
+                    st.error('全市场行情不可用，请稍后重试或开启抽样核验。'); return
+                names,count=stock_names()
+                raw=pd.DataFrame(list(names.items()),columns=['代码','名称'])
+                if exclude: raw=raw[~raw['名称'].astype(str).str.contains('ST|退',case=False,regex=True)]
+                raw=raw.sort_values('代码')
+                if raw.empty: st.error('备用股票名单不可用'); return
+                # Rotate the deterministic sample daily; no fabricated PE or ERP.
+                offset=pd.Timestamp.now(tz='Asia/Shanghai').date().toordinal()*limit%len(raw)
+                candidates=pd.concat([raw.iloc[offset:],raw.iloc[:offset]]).head(limit).copy()
+                candidates['初筛ERP']=np.nan
+                stamp=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')
+                source='备用名单抽样（未进行全市场ERP初筛）'
+                st.warning('全市场估值接口均不可用，改为名单抽样历史核验。结果不代表全市场。')
         histories={}; rows=[]; progress=st.progress(0)
         def fetch(c):
             try:
@@ -705,14 +790,17 @@ def screen_page(years):
                 c,x,row=f.result(); rows.append(row)
                 if x is not None: histories[c]=x
                 progress.progress(i/len(pool),text=f'历史核验 {i}/{len(pool)}')
-        st.session_state['screen_result']=(raw.shape[0],stamp,date_label(b.date),float(b.bond),candidates,pd.DataFrame(rows),histories,minimum,limit,exclude)
+        st.session_state['screen_result']=(raw.shape[0],stamp,date_label(b.date),float(b.bond),candidates,pd.DataFrame(rows),histories,minimum,limit,exclude,source)
     saved=st.session_state.get('screen_result')
     if not saved: return
-    total,stamp,bd,rate,candidates,table,histories,oldmin,oldlimit,oldexclude=saved
+    total,stamp,bd,rate,candidates,table,histories,oldmin,oldlimit,oldexclude,source=saved
     if (minimum,limit,exclude)!=(oldmin,oldlimit,oldexclude): st.info('初筛条件已修改，请重新筛选。'); return
-    st.caption(f'行情返回 {total} 只｜候选 {len(candidates)} 只｜历史核验成功 {len(histories)} 只｜获取时间 {stamp}｜初筛国债 {rate:.2f}%（{bd}）')
-    if total<4000: st.warning('行情返回数量较少，不能视为完整全市场覆盖。')
-    if table.empty: st.info('没有符合初筛条件的股票。'); return
+    st.caption('筛选方式：'+source)
+    st.caption('备用行情市盈率口径可能不同，仅用于初筛；正式核验使用历史PE-TTM。')
+    if source.startswith('备用'): st.warning('仅为名单抽样结果，未覆盖全市场，也未按当前ERP预排序。')
+    st.caption(f'名单或行情返回 {total} 只｜候选 {len(candidates)} 只｜历史核验成功 {len(histories)} 只｜获取时间 {stamp}｜初筛国债 {rate:.2f}%（{bd}）')
+    if total<4000 and not source.startswith('备用'): st.warning('行情返回数量较少，不能视为完整全市场覆盖。')
+    if table.empty: st.info('没有可核验的候选股票。'); return
     table=table.merge(candidates[['代码','名称','初筛ERP']],on='代码',how='left')
     with st.expander('初筛候选及核验状态'): st.dataframe(table,hide_index=True)
     if not histories: st.warning('历史核验全部失败，请稍后重试。'); return
@@ -729,7 +817,7 @@ def screen_page(years):
     code=st.selectbox('选择股票查看走势',result['代码'].tolist(),format_func=lambda c:f'{names[c]} ({c})',key='screen_detail')
     favorite_button(code,'screen_favorite'); show(histories[code],names[code],years)
 
-mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测','全市场选股'],horizontal=True,label_visibility='collapsed')
+mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测','全市场选股','估值预警'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
 if st.button('立即刷新'):
     st.cache_data.clear()
@@ -817,6 +905,8 @@ def main():
                     favorite_button(code,'batch_favorite')
                     show(histories[code],names.get(code,code),years)
 
+        elif mode=='估值预警':
+            alert_page(years)
         elif mode=='全市场选股':
             screen_page(years)
         elif mode=='估值对比':
@@ -827,4 +917,4 @@ def main():
             research_page(years)
     except Exception as e: st.error('数据获取或计算失败，没有使用模拟行情。'); st.code(str(e))
 main()
-st.caption('来源：AKShare 转接中证指数、新浪、东方财富、百度股市通及国债收益率。页面开启时每15分钟尝试刷新。滚动参考线仅使用此前10年数据，大盘至少252个有效样本；个股120至251个此前样本仅供参考，252个起才显示正式观察区。')
+st.caption('来源：AKShare 转接中证指数、新浪、腾讯、东方财富、百度股市通、乐咕乐股及国债收益率。页面开启时每15分钟尝试刷新。滚动参考线仅使用此前10年数据，大盘至少252个有效样本；个股120至251个此前样本仅供参考，252个起才显示正式观察区。')

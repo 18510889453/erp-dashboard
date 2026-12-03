@@ -11,7 +11,7 @@ def bond():
     return clean(ak.bond_zh_us_rate(start_date=START),{'日期':'date','中国国债收益率10年':'bond'})
 @st.cache_data(ttl=900,show_spinner=False)
 def index_data(code):
-    raw=ak.stock_zh_index_hist_csindex(symbol=code,start_date=START,end_date=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d'))
+    raw=ak.index_hist_csindex(symbol=code,start_date=START,end_date=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d'))
     if raw.empty or not raw['指数代码'].astype(str).str.zfill(6).eq(code).all(): raise ValueError('指数身份无法核验')
     return raw
 @st.cache_data(ttl=900,show_spinner=False)

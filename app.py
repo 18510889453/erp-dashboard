@@ -58,10 +58,10 @@ def excel_bytes(frame, include_index=False, percent_points=(), ratios=()):
 def export_buttons(frame, filename, include_index=False, percent_points=None, ratios=()):
     if percent_points is None: percent_points=('ERP','历史分位','erp','rank','bond','mean','ERP (%)','历史分位 (%)')
     a,b=st.columns(2)
-    a.download_button('下载 CSV',frame.to_csv(index=include_index).encode('utf-8-sig'),filename+'.csv',mime='text/csv',key='csv_'+filename)
+    a.download_button('📄 下载 CSV',frame.to_csv(index=include_index).encode('utf-8-sig'),filename+'.csv',mime='text/csv',key='csv_'+filename)
     try:
         payload=excel_bytes(frame,include_index,percent_points,ratios)
-        b.download_button('下载 Excel',payload,filename+'.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='xlsx_'+filename)
+        b.download_button('📗 下载 Excel',payload,filename+'.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='xlsx_'+filename)
     except ImportError: b.caption('Excel 导出需要 openpyxl，请检查 requirements.txt。')
     except Exception as e: b.caption('Excel 导出失败：'+str(e))
 
@@ -201,6 +201,34 @@ html, body, [data-testid="stAppViewContainer"] {font-size:18px;}
 .block-container {padding-top:2rem; padding-bottom:2rem;}
 [data-testid="stVerticalBlock"] {gap:0.65rem;}
 
+
+/* Jelly navigation: retain native radio accessibility and keyboard behavior. */
+.st-key-nav_primary_v654 [role="radiogroup"] label, [class*="st-key-nav_v654_"] [role="radiogroup"] label {position:relative; border-radius:12px; padding:5px 8px; transition:background .18s;}
+.st-key-nav_primary_v654 [role="radiogroup"] label > div:first-child, [class*="st-key-nav_v654_"] [role="radiogroup"] label > div:first-child {position:absolute; opacity:0; width:1px; height:1px; overflow:hidden;}
+.st-key-nav_primary_v654 [role="radiogroup"] label:focus-within, [class*="st-key-nav_v654_"] [role="radiogroup"] label:focus-within {outline:2px solid #8a91a0; outline-offset:2px;}
+.st-key-nav_primary_v654 [role="radiogroup"] label::before, [class*="st-key-nav_v654_"] [role="radiogroup"] label::before {display:inline-block; font-size:25px; line-height:1.25; flex-shrink:0; transition:transform .2s cubic-bezier(.2,.8,.4,1.3);}
+.st-key-nav_primary_v654 label:has(input:checked), [class*="st-key-nav_v654_"] label:has(input:checked) {background:rgba(150,150,160,.14);}
+.st-key-nav_primary_v654 label:has(input:checked)::before, [class*="st-key-nav_v654_"] label:has(input:checked)::before {transform:scale(1.2,.60);}
+.st-key-nav_primary_v654 label:active::before, [class*="st-key-nav_v654_"] label:active::before {transform:scale(1.25,.48);}
+@media(prefers-reduced-motion:reduce){.st-key-nav_primary_v654 label::before,[class*="st-key-nav_v654_"] label::before{transition:none!important;}}
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(1)::before {content:"🤗";}
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(1):has(input:checked)::before {content:"😚";}
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(2)::before {content:"😋";}
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(2):has(input:checked)::before {content:"😝";}
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(3)::before {content:"🥰";}
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(3):has(input:checked)::before {content:"😙";}
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(4)::before {content:"😙";}
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(4):has(input:checked)::before {content:"😣";}
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(5)::before {content:"🥳";}
+.st-key-nav_primary_v654 [role="radiogroup"] label:nth-of-type(5):has(input:checked)::before {content:"😆";}
+.st-key-nav_v654_股票选择 [role="radiogroup"] label:nth-of-type(1)::before {content:"🐱";}
+.st-key-nav_v654_股票选择 [role="radiogroup"] label:nth-of-type(2)::before {content:"🐰";}
+.st-key-nav_v654_研究与筛选 [role="radiogroup"] label:nth-of-type(1)::before {content:"🍓";}
+.st-key-nav_v654_研究与筛选 [role="radiogroup"] label:nth-of-type(2)::before {content:"🍑";}
+.st-key-nav_v654_研究与筛选 [role="radiogroup"] label:nth-of-type(3)::before {content:"🍒";}
+.st-key-nav_v654_研究与筛选 [role="radiogroup"] label:nth-of-type(4)::before {content:"🍋";}
+.st-key-nav_v654_系统工具 [role="radiogroup"] label:nth-of-type(1)::before {content:"🛡️";}
+.st-key-nav_v654_系统工具 [role="radiogroup"] label:nth-of-type(2)::before {content:"📦";}
 </style>""", unsafe_allow_html=True)
 START='20130101'
 
@@ -655,9 +683,9 @@ def market_dashboard(x):
 def with_progress(fetch):
     bar=st.progress(0,text='准备查询（可能使用缓存）')
     try:
-        bar.progress(15,text='正在获取行情、估值并计算（可能使用缓存）')
+        bar.progress(15,text='🐢 正在努力搬运数据…（可能使用缓存）')
         result=fetch()
-        bar.progress(100,text='查询完成')
+        bar.progress(100,text='🎉 数据准备好啦！')
         return result
     except Exception:
         bar.empty()
@@ -819,7 +847,7 @@ def account_panel():
                 st.error('云端收藏读取失败，未覆盖任何数据。请重试或退出后重新登录。')
                 if st.button('重试云端读取'): st.rerun()
                 st.stop()
-        with st.expander('账号管理 · 已登录'):
+        with st.expander('🐱 账号管理 · 已登录'):
             st.caption(ss['cloud_auth']['email'])
             if st.button('退出账号',key='cloud_logout'):
                 try: cloud_request('/auth/v1/logout','POST',token=cloud_token())
@@ -960,7 +988,7 @@ def alert_page(years):
 
 def watch_page(years):
     pool=favorites()
-    if 'cloud_auth' in st.session_state: st.caption(f'已收藏 {len(pool)} 只股票 · 云端账号保存')
+    if 'cloud_auth' in st.session_state: st.caption(f'已收藏 {len(pool)} 只股票 · ☁️ 云端账号保存')
     else: st.caption(f'已收藏 {len(pool)} 只股票 · 游客临时收藏，登录后使用云端收藏')
     data=st.session_state['watch_data']
     if not pool:
@@ -1084,7 +1112,7 @@ def compare_page(years):
 
 account_panel()
 init_watch()
-st.markdown('### 股债性价比 V6.6.1')
+st.markdown('### 股债性价比 ✨ V6.6.2')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1351,16 +1379,16 @@ primary=st.radio('快捷导航',['大盘','股票选择','我的自选','研究�
 if primary in ('大盘','我的自选'):
     mode=primary
 else:
-    mode=st.selectbox('功能页面',NAV[primary],key='nav_v654_'+primary,label_visibility='collapsed')
+    mode=st.radio('功能页面',NAV[primary],horizontal=True,key='nav_v654_'+primary,label_visibility='collapsed')
 years=st.session_state.get('chart_years',0)
 if mode not in NAV['系统工具']:
     range_col, refresh_col=st.columns([3,2])
     with range_col:
         years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部历史' if n==0 else f'近{n}年',key='chart_years',label_visibility='collapsed')
     with refresh_col:
-        refresh_all=st.button('立即刷新',use_container_width=True)
+        refresh_all=st.button('🔄 立即刷新',use_container_width=True)
 else:
-    refresh_all=st.button('立即刷新',use_container_width=True)
+    refresh_all=st.button('🔄 立即刷新',use_container_width=True)
 if refresh_all:
     db_expire()
     st.cache_data.clear()
@@ -1399,7 +1427,7 @@ def main():
             if file: text+='\n'+(pd.read_excel(file,dtype=str,header=None).fillna('').to_csv(index=False,header=False) if file.name.endswith('.xlsx') else file.getvalue().decode('utf-8-sig'))
             pool=codes(text)
             if len(pool)>20: st.warning('请分批导入'); return
-            if st.button('开始查询') and pool:
+            if st.button('🔍 开始查询') and pool:
                 started=time.monotonic()
                 progress=st.progress(0,text='准备查询：获取共享国债数据')
                 shared=bond()

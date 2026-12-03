@@ -608,13 +608,13 @@ def chart(x,title):
         if g.iloc[0]:
             end=g.index[-1]+pd.Timedelta(days=1)
             f.add_vrect(x0=g.index[0],x1=end,fillcolor=red if g.iloc[0]>0 else blue,opacity=.18,line_width=0,layer='below',row=1,col=1)
-    f.add_trace(go.Scatter(x=x.index,y=x['mean'],name='历史均值',line=dict(color='#777777',width=1)),row=2,col=1)
-    for k in [-2,-1,1,2]:
-        f.add_trace(go.Scatter(x=x.index,y=x['mean']+k*x['std'],name=f'均值{k:+d}σ',line=dict(color='#888888',dash='dash',width=1)),row=2,col=1)
-    f.add_trace(go.Scatter(x=x.index,y=x.erp,name='ERP',line=dict(color=red,width=1.5),connectgaps=False),row=2,col=1)
     for k, color in [(1,red),(-1,blue)]:
         f.add_trace(go.Scatter(x=x.index,y=x['mean'],line=dict(width=0),showlegend=False,hoverinfo='skip'),row=2,col=1)
         f.add_trace(go.Scatter(x=x.index,y=x.erp.where((x.erp-x['mean'])*k>=0,x['mean']).where(x.erp.notna()),fill='tonexty',fillcolor='rgba(163,61,80,.20)' if k==1 else 'rgba(115,154,203,.25)',line=dict(width=0),showlegend=False,hoverinfo='skip'),row=2,col=1)
+    for k in [-2,-1,1,2]:
+        f.add_trace(go.Scatter(x=x.index,y=x['mean']+k*x['std'],name=f'均值{k:+d}σ',line=dict(color=('#C94A56' if k>0 else '#356BA8'),dash='dash' if abs(k)==1 else 'dot',width=1.8),legendrank=30+k),row=2,col=1)
+    f.add_trace(go.Scatter(x=x.index,y=x['mean'],name='历史均值',line=dict(color='#A66B08',width=3),legendrank=10,connectgaps=False),row=2,col=1)
+    f.add_trace(go.Scatter(x=x.index,y=x.erp,name='ERP',line=dict(color=red,width=2),legendrank=20,connectgaps=False),row=2,col=1)
     f.update_yaxes(title_text='价格 / 点位',row=1,col=1); f.update_yaxes(title_text='ERP（百分点）',row=2,col=1)
     f.update_layout(template='plotly_white',height=540,hovermode='x unified',legend=dict(orientation='h',y=-.12),margin=dict(l=10,r=10,t=10,b=40))
     f.update_yaxes(fixedrange=True)
@@ -1209,7 +1209,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.7.1')
+st.markdown('### 股债性价比 ✨ V6.7.2')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)

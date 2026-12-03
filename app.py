@@ -506,7 +506,7 @@ def compare_page(years):
 
 
 init_watch()
-st.markdown('### 股债性价比 V6.1.3')
+st.markdown('### 股债性价比 V6.2')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
@@ -664,7 +664,72 @@ def research_page(years):
                 st.download_button('导出原版回测',old.to_csv().encode('utf-8-sig'),'backtest.csv')
         else: st.caption('原版动态仓位回测仅适用于大盘。')
 
-mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测'],horizontal=True,label_visibility='collapsed')
+@st.cache_data(ttl=900,show_spinner=False)
+def market_snapshot():
+    raw=ak.stock_zh_a_spot_em()
+    required=['代码','名称','市盈率-动态']
+    if not set(required).issubset(raw.columns): raise ValueError('全市场行情缺少动态市盈率字段')
+    x=raw[required].copy(); x['代码']=x['代码'].astype(str).str.zfill(6)
+    x=x[x['代码'].str.fullmatch(r'\d{6}')].drop_duplicates('代码')
+    x['市盈率-动态']=pd.to_numeric(x['市盈率-动态'],errors='coerce')
+    return x, pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')
+
+def screen_candidates(raw, rate, minimum, exclude_st, limit):
+    x=raw.copy(); x=x[np.isfinite(x['市盈率-动态']) & (x['市盈率-动态']>0)].copy()
+    if exclude_st: x=x[~x['名称'].astype(str).str.contains('ST|退',case=False,regex=True)]
+    x['初筛ERP']=100/x['市盈率-动态']-rate
+    return x[x['初筛ERP']>=minimum].sort_values('初筛ERP',ascending=False).head(limit)
+
+def screen_page(years):
+    st.subheader('全市场ERP选股器')
+    st.caption('第一步使用全市场动态市盈率快速初筛（不是PE-TTM）；第二步查询候选股票真实历史PE-TTM及同日国债收益率。初筛可能遗漏符合正式条件的股票。')
+    minimum=st.number_input('最低ERP（%）',value=3.,step=.5,key='screen_min')
+    percentile=st.slider('最低历史分位（%）',0,100,80,5,key='screen_pct')
+    with st.expander('高级设置'):
+        limit=st.selectbox('最多核验候选数量',[10,20,30],index=1,key='screen_limit')
+        exclude=st.checkbox('排除ST及退市标记股票',value=True,key='screen_st')
+    if st.button('开始全市场筛选',key='screen_run'):
+        with st.spinner('获取全市场行情及国债数据'):
+            raw,stamp=market_snapshot(); shared=bond(); valid=shared.dropna(subset=['bond']).sort_values('date'); valid=valid[valid.bond.between(-5,20)]
+            if valid.empty: raise ValueError('无有效国债收益率')
+            b=valid.iloc[-1]; candidates=screen_candidates(raw,float(b.bond),minimum,exclude,limit)
+        histories={}; rows=[]; progress=st.progress(0)
+        def fetch(c):
+            try:
+                x=stock(c,_shared_bond=shared); a=x.dropna(subset=['erp']).iloc[-1]
+                return c,x,{'代码':c,'ERP':a.erp,'历史分位':a['rank'] if a.get('prior_count',0)>=252 else np.nan,'日期':date_label(a.name),'状态':'成功','估值来源':x.attrs.get('valuation_source','')}
+            except Exception as e: return c,None,{'代码':c,'状态':str(e)[:150]}
+        pool=candidates['代码'].tolist()
+        with ThreadPoolExecutor(max_workers=3) as ex:
+            for i,f in enumerate(as_completed([ex.submit(fetch,c) for c in pool]),1):
+                c,x,row=f.result(); rows.append(row)
+                if x is not None: histories[c]=x
+                progress.progress(i/len(pool),text=f'历史核验 {i}/{len(pool)}')
+        st.session_state['screen_result']=(raw.shape[0],stamp,date_label(b.date),float(b.bond),candidates,pd.DataFrame(rows),histories,minimum,limit,exclude)
+    saved=st.session_state.get('screen_result')
+    if not saved: return
+    total,stamp,bd,rate,candidates,table,histories,oldmin,oldlimit,oldexclude=saved
+    if (minimum,limit,exclude)!=(oldmin,oldlimit,oldexclude): st.info('初筛条件已修改，请重新筛选。'); return
+    st.caption(f'行情返回 {total} 只｜候选 {len(candidates)} 只｜历史核验成功 {len(histories)} 只｜获取时间 {stamp}｜初筛国债 {rate:.2f}%（{bd}）')
+    if total<4000: st.warning('行情返回数量较少，不能视为完整全市场覆盖。')
+    if table.empty: st.info('没有符合初筛条件的股票。'); return
+    table=table.merge(candidates[['代码','名称','初筛ERP']],on='代码',how='left')
+    with st.expander('初筛候选及核验状态'): st.dataframe(table,hide_index=True)
+    if not histories: st.warning('历史核验全部失败，请稍后重试。'); return
+    today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
+    dates=pd.to_datetime(table['日期'],errors='coerce')
+    result=table[(table['状态']=='成功') & (table['ERP']>=minimum) & (table['历史分位']>=percentile) & ((today-dates).dt.days.between(0,7))].copy()
+    st.caption('正式结果排除历史样本不足252、估值日期超过7天及核验失败的股票；各股日期可能不同。')
+    if result.empty: st.info('本批候选没有满足正式条件的股票。'); return
+    order=st.selectbox('排序',['历史分位','ERP'],key='screen_order'); result=result.sort_values(order,ascending=False)
+    st.dataframe(result[['名称','ERP','历史分位','代码','日期']],hide_index=True,column_config={k:st.column_config.NumberColumn(format='%.2f%%') for k in ['ERP','历史分位']})
+    st.download_button('导出筛选结果',result.to_csv(index=False).encode('utf-8-sig'),'screen.csv')
+    if st.button('收藏全部筛选结果',key='screen_all'): change_favorites(add=result['代码'].tolist()); st.rerun()
+    names=dict(zip(result['代码'],result['名称']))
+    code=st.selectbox('选择股票查看走势',result['代码'].tolist(),format_func=lambda c:f'{names[c]} ({c})',key='screen_detail')
+    favorite_button(code,'screen_favorite'); show(histories[code],names[code],years)
+
+mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测','全市场选股'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
 if st.button('立即刷新'):
     st.cache_data.clear()
@@ -672,6 +737,7 @@ if st.button('立即刷新'):
     st.session_state.pop('watch_result',None)
     st.session_state.pop('compare_result',None)
     st.session_state.pop('bt_data',None)
+    st.session_state.pop('screen_result',None)
 @st.fragment(run_every='15m')
 def main():
     try:
@@ -751,6 +817,8 @@ def main():
                     favorite_button(code,'batch_favorite')
                     show(histories[code],names.get(code,code),years)
 
+        elif mode=='全市场选股':
+            screen_page(years)
         elif mode=='估值对比':
             compare_page(years)
         elif mode=='我的自选':

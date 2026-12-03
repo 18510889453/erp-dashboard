@@ -109,7 +109,22 @@ def clean(raw, mapping):
     return x.sort_values('date').drop_duplicates('date',keep='last')
 
 def rank(s, minimum=252):
-    return s.rolling('3652D',min_periods=minimum+1,closed='both').apply(lambda a: 100*(np.sum(a[np.isfinite(a)]<=a[-1])-1)/(np.isfinite(a).sum()-1) if np.isfinite(a[-1]) else np.nan,raw=True)
+    # Exact inclusive 3652-day window; exclude current observation from rank.
+    from bisect import bisect_left, bisect_right, insort
+    values=s.to_numpy(dtype=float); dates=s.index.asi8
+    span=pd.Timedelta(days=3652).value
+    # pandas >=2 can store datetime indices in units other than ns.
+    dates=s.index.to_numpy(dtype='datetime64[ns]').astype('int64')
+    result=np.full(len(s),np.nan); window=[]; left=0
+    for i,value in enumerate(values):
+        while left<i and dates[left]<dates[i]-span:
+            old=values[left]
+            if np.isfinite(old): window.pop(bisect_left(window,old))
+            left+=1
+        if np.isfinite(value):
+            if len(window)>=minimum: result[i]=100*bisect_right(window,value)/len(window)
+            insort(window,value)
+    return pd.Series(result,index=s.index,name=s.name)
 
 def combine(price,pe,bond,pb=None):
     x=price.merge(pe,on='date',how='left').merge(bond,on='date',how='left').sort_values('date').set_index('date')
@@ -117,8 +132,6 @@ def combine(price,pe,bond,pb=None):
     x.attrs['bond_source']=bond.attrs.get('bond_source','未知')
     x.attrs['bond_storage_status']=bond.attrs.get('storage_status','')
     x['pe']=x.pe.where(np.isfinite(x.pe)&(x.pe>0)); x['bond']=x.bond.where(x.bond.between(-5,20)); x['erp']=100/x.pe-x.bond
-    x['rank']=rank(x.erp); x['pe_rank']=rank(x.pe)
-    if 'pb' in x: x['pb_rank']=rank(x.pb.where(x.pb>0))
     for n in [20,60,120,250]: x[f'MA{n}']=x.close.rolling(n).mean()
     return x
 
@@ -188,7 +201,7 @@ def stock_bands(x):
     x=bands(x,120)
     r=x.erp.rolling('3652D',min_periods=1,closed='left')
     x['prior_count']=r.count().fillna(0).astype(int)
-    x['rank']=x.erp.rolling('3652D',min_periods=121,closed='both').apply(lambda a: 100*(np.sum(a[np.isfinite(a)]<=a[-1])-1)/(np.isfinite(a).sum()-1) if np.isfinite(a[-1]) else np.nan,raw=True)
+    x['rank']=rank(x.erp,120)
     return x
 
 st.set_page_config(page_title='股债性价比',layout='wide')
@@ -501,7 +514,8 @@ def finish(x,individual=False):
     x=x.loc[(x.index<cutoff)&(x.index>=pd.Timestamp('2013-01-01'))]
     if not x.erp.notna().any(): raise ValueError('无有效同日估值数据')
     # Recompute ranks after the same date cutoff used by bands and quality checks.
-    x=x.copy(); x['rank']=rank(x.erp); x['pe_rank']=rank(x.pe)
+    x=x.copy(); x['pe_rank']=rank(x.pe)
+    if not individual: x['rank']=rank(x.erp)
     if 'pb' in x: x['pb_rank']=rank(x.pb.where(x.pb>0))
     x=stock_bands(x) if individual else bands(x)
     x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')
@@ -563,10 +577,11 @@ def stock_online(code,adjust="",_shared_bond=None):
         candidates=[]
         errors=[]
         day=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y-%m-%d')
+        shared_bond=bond() if _shared_bond is None else _shared_bond
         for label in ['东方财富原始API','百度股市通','东方财富估值','乐咕乐股']:
             try:
                 pe=valuation(code,label,day)
-                trial=finish(combine(p,pe,bond() if _shared_bond is None else _shared_bond),individual=True)
+                trial=finish(combine(p,pe,shared_bond),individual=True)
                 candidates.append((trial,label))
             except Exception as e: errors.append(label+': '+str(e)[:100])
         if not candidates: raise ValueError('；'.join(errors))
@@ -600,6 +615,18 @@ def stock(code,adjust="",_shared_bond=None):
 def date_label(value):
     d=pd.Timestamp(value)
     return f'{d.year}/{d.month}/{d.day}'
+def time_axis(fig, bottom_axis=None):
+    """Date ticks always include year; only the bottom shared axis has a slider."""
+    fig.update_xaxes(type='date', fixedrange=False, hoverformat='%Y/%m/%d',
+        tickformat='%Y/%m', tickformatstops=[
+            dict(dtickrange=[None, 'M1'], value='%Y/%m/%d'),
+            dict(dtickrange=['M1', 'M12'], value='%Y/%m'),
+            dict(dtickrange=['M12', None], value='%Y年')],
+        nticks=5, tickfont=dict(size=12), rangeslider=dict(visible=False))
+    target=fig.layout[bottom_axis or 'xaxis']
+    target.update(showticklabels=True, rangeslider=dict(visible=True, thickness=.12,
+        bgcolor='#F5E9EB', bordercolor='#E05260', borderwidth=1))
+
 def chart(x,title):
     f=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[.59,.41],vertical_spacing=.06)
     red='#a33d50'; blue='#739acb'
@@ -619,11 +646,11 @@ def chart(x,title):
     f.add_trace(go.Scatter(x=x.index,y=x['mean'],name='历史均值',line=dict(color='#A66B08',width=3),legendrank=10,connectgaps=False),row=2,col=1)
     f.add_trace(go.Scatter(x=x.index,y=x.erp,name='ERP',line=dict(color=red,width=2),legendrank=20,connectgaps=False),row=2,col=1)
     f.update_yaxes(title_text='价格 / 点位',row=1,col=1); f.update_yaxes(title_text='ERP（百分点）',row=2,col=1)
-    f.update_layout(template='plotly_white',height=540,hovermode='x unified',legend=dict(orientation='h',y=-.12),margin=dict(l=10,r=10,t=10,b=40))
+    f.update_layout(template='plotly_white',height=650,hovermode='x unified',legend=dict(orientation='h',y=1.02,yanchor='bottom'),margin=dict(l=10,r=10,t=100,b=45))
     f.update_yaxes(fixedrange=True)
-    f.update_xaxes(fixedrange=False, type='date', hoverformat='%Y/%-m/%-d', tickformat='%-m/%-d', tickformatstops=[dict(dtickrange=[None, 'M1'], value='%-m/%-d'), dict(dtickrange=['M1', 'M12'], value='%Y/%-m'), dict(dtickrange=['M12', None], value='%Y')])
+    time_axis(f, 'xaxis2')
     f.update_traces(xhoverformat='%Y/%-m/%-d'); f.update_layout(dragmode='pan',font=dict(size=16),legend=dict(font=dict(size=14)))
-    st.caption('左右拖动时间轴；使用 + / − 横向缩放，重置恢复全部时间范围。')
+    st.caption('拖动底部时间滑块可平移，拖动两端可缩放；上下图同步。使用 + / − 缩放，重置恢复全部时间范围。')
     st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage','toggleSpikelines','hoverClosestCartesian','hoverCompareCartesian']})
 def summary(x):
     storage_note(x)
@@ -1194,9 +1221,10 @@ def compare_page(years):
         f.add_hrect(y0=80,y1=100,fillcolor='#a33d50',opacity=.10,line_width=0,layer='below')
         f.add_hrect(y0=0,y1=20,fillcolor='#739acb',opacity=.12,line_width=0,layer='below')
         f.update_yaxes(range=[0,100]); st.caption('80–100与0–20分位为辅助观察带，并非原有标准差信号。')
-    f.update_layout(template='plotly_white',height=480,dragmode='pan',hovermode='x unified',font=dict(size=16),legend=dict(orientation='h',y=1.02,yanchor='bottom',x=0,font=dict(size=12)),margin=dict(l=10,r=10,t=90,b=35))
+    f.update_layout(template='plotly_white',height=560,dragmode='pan',hovermode='x unified',font=dict(size=16),legend=dict(orientation='h',y=1.02,yanchor='bottom',x=0,font=dict(size=12)),margin=dict(l=10,r=10,t=90,b=35))
     f.update_yaxes(fixedrange=True,title_text=metric+' (%)')
-    f.update_xaxes(range=[start,chart_end] if start<chart_end else None,type='date',fixedrange=False,hoverformat='%Y/%-m/%-d',tickformat='%-m/%-d',tickformatstops=[dict(dtickrange=[None,'M1'],value='%-m/%-d'),dict(dtickrange=['M1','M12'],value='%Y/%-m'),dict(dtickrange=['M12',None],value='%Y')])
+    time_axis(f)
+    f.update_xaxes(range=[start,chart_end] if start<chart_end else None)
     f.update_traces(xhoverformat='%Y/%-m/%-d')
     st.plotly_chart(f,use_container_width=True,key=f'compare_chart_{metric}_{start}_{chart_end}',config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage']})
     export=pd.concat([s.rename(labels[c]) for c,s in series.items()],axis=1)
@@ -1212,7 +1240,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.7.3')
+st.markdown('### 股债性价比 ✨ V6.7.5')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1349,7 +1377,7 @@ def research_page(years):
         r=results[h]; view=x.loc[valid.index[valid][0]:] if valid.any() else x.iloc[:0]
         f=go.Figure(go.Scatter(x=view.index,y=view.close,name='价格'))
         if len(r): f.add_scatter(x=r['信号日期'],y=x.close.reindex(r['信号日期']).to_numpy(),mode='markers',name='有效信号',marker=dict(color='#b94b50',size=7))
-        f.update_layout(template='plotly_white',height=380,dragmode='pan',legend=dict(orientation='h',y=1.12)); f.update_xaxes(tickformat='%Y/%m',hoverformat='%Y/%m/%d'); f.update_yaxes(fixedrange=True)
+        f.update_layout(template='plotly_white',height=460,dragmode='pan',legend=dict(orientation='h',y=1.12)); time_axis(f); f.update_yaxes(fixedrange=True)
         st.plotly_chart(f,use_container_width=True,config={'displaylogo':False,'scrollZoom':False})
         bins=[]
         for lo in range(0,100,20):

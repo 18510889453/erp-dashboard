@@ -135,43 +135,9 @@ def combine(price,pe,bond,pb=None):
     for n in [20,60,120,250]: x[f'MA{n}']=x.close.rolling(n).mean()
     return x
 
-QUALITY_VERSION=2
-
-def quality_check(x):
-    v=x.dropna(subset=['erp']); a=v.iloc[-1]
-    if not x.index.is_unique or not x.index.is_monotonic_increasing: raise ValueError('计算日期重复或乱序')
-    if not np.isfinite(v[['close','pe','bond','erp']].to_numpy()).all() or (v.close<=0).any() or (v.pe<=0).any() or not v.bond.between(-5,20).all(): raise ValueError('计算输入无效')
-    if not np.allclose((1/v.pe-v.bond/100)*100,v.erp,rtol=0,atol=1e-8): raise ValueError('ERP复算不一致')
-    prior=v.loc[(v.index>=a.name-pd.Timedelta(days=3652))&(v.index<a.name),'erp']
-    if pd.notna(a['rank']) and (not len(prior) or not np.isclose(a['rank'],100*(prior<=a.erp).mean(),atol=1e-8)): raise ValueError('最新历史分位复算不一致')
-    # pandas closed='left' includes the left endpoint and excludes today.
-    bp=prior
-    for col,expected in [('mean',bp.mean()),('std',bp.std())]:
-        if pd.notna(a[col]) and not np.isclose(a[col],expected,atol=1e-8): raise ValueError(f'统计复算不一致：{col}，计算值={a[col]:.10g}，复算值={expected:.10g}，差值={a[col]-expected:.10g}，样本={len(bp)}')
-    notes=[]
-    coverage=len(v)/len(x)
-    if coverage<.9: notes.append('价格日期中的有效ERP覆盖不足90%（非交易日历覆盖率）')
-    if len(v)>1 and abs(v.erp.iloc[-1]-v.erp.iloc[-2])>=1.5: notes.append('最新相邻有效ERP变化达到1.5个百分点')
-    if len(prior)<252: notes.append('此前有效样本不足252')
-    age=(pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-a.name).days
-    if age>7: notes.append('共同数据日超过7天')
-    x.attrs.update(quality_version=QUALITY_VERSION,quality_notes=notes,quality_coverage=coverage,quality_cross='未独立验证',quality_block=bool(notes))
-    return x
-
 def quality_status(x):
-    if '历史快照' in x.attrs.get('storage_status','') or '历史快照' in x.attrs.get('bond_storage_status',''): return '历史快照'
-    if x.attrs.get('quality_version')!=QUALITY_VERSION: return '旧数据未自检'
-    if x.attrs.get('quality_block'): return '待复核'
-    return '部分验证' if x.attrs.get('quality_cross')!='同日PE交叉一致' else '基础自检通过'
-
-def quality_note(x):
-    state=quality_status(x)
-    st.caption('数据质量：'+state)
-    with st.expander('数据自检报告'):
-        st.write('PE交叉验证：'+x.attrs.get('quality_cross','未执行'))
-        if 'quality_coverage' in x.attrs: st.write(f"有效ERP占价格日期：{x.attrs['quality_coverage']:.1%}")
-        for note in x.attrs.get('quality_notes',[]): st.warning(note)
-        st.caption('基础检查不证明原始数据真实；交易日历、国债独立交叉验证及财报披露时点尚未验证。')
+    if any('历史快照' in x.attrs.get(k,'') for k in ('storage_status','bond_storage_status')): return '历史快照'
+    return '未独立核验'
 
 def backtest(x,cost=0.001):
     # Signal at close t; execute at close t+1; earn return starting t+2.
@@ -403,7 +369,7 @@ def snapshot(key,fetch,ttl=900,column='erp'):
     old=db_read(key)
     def cached(reason):
         x=old[0].copy(); x.attrs.update(storage_status=reason,storage_saved_at=pd.Timestamp(old[1],unit='s',tz='UTC').tz_convert('Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')); return x
-    if old and time.time()-old[2]<ttl and (column!='erp' or old[0].attrs.get('quality_version')==QUALITY_VERSION): return cached('数据库缓存')
+    if old and time.time()-old[2]<ttl: return cached('数据库缓存')
     try:
         x=fetch(); valid=x[column].dropna()
         if '历史快照' in x.attrs.get('bond_storage_status',''):
@@ -414,12 +380,11 @@ def snapshot(key,fetch,ttl=900,column='erp'):
         n=len(valid)
         if old and (last<old[3] or n<old[4]):
             return cached('在线数据覆盖退化，使用历史快照')
-        if column=='erp' and x.attrs.get('quality_conflict'): raise ValueError('同日PE来源冲突')
         x.attrs['storage_status']='在线更新'
         if not db_write(key,x,last,n): x.attrs['storage_status']='在线更新（数据库写入失败）'
         return x
     except Exception as e:
-        if old: return cached('在线请求或自检失败，使用历史快照：'+str(e)[:100])
+        if old: return cached('在线请求失败，使用历史快照：'+str(e)[:100])
         raise
 
 def storage_note(x):
@@ -509,7 +474,7 @@ def market_online():
 
     report_stage(50, "获取国债收益率")
     b=bond()
-    report_stage(75, "计算ERP及历史统计并自检")
+    report_stage(75, "计算ERP及历史统计")
     x=finish(combine(price,pe,b)); x.attrs.update(price_source=price_source,valuation_source=valuation_source); return x
 def finish(x,individual=False):
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
@@ -522,7 +487,7 @@ def finish(x,individual=False):
     if 'pb' in x: x['pb_rank']=rank(x.pb.where(x.pb>0))
     x=stock_bands(x) if individual else bands(x)
     x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')
-    return quality_check(x)
+    return x
 def call_api(names, **kwargs):
     errors=[]
     for name in names:
@@ -584,7 +549,7 @@ def stock_online(code,adjust="",_shared_bond=None):
         report_stage(20, "获取国债收益率")
         shared_bond=bond() if _shared_bond is None else _shared_bond
         for i,label in enumerate(['东方财富原始API','百度股市通','东方财富估值','乐咕乐股']):
-            report_stage(30+i*13, f'估值来源 {i+1}/4：{label}（获取及自检）')
+            report_stage(30+i*13, f'估值来源 {i+1}/4：{label}（获取数据）')
             try:
                 pe=valuation(code,label,day)
                 trial=finish(combine(p,pe,shared_bond),individual=True)
@@ -592,17 +557,8 @@ def stock_online(code,adjust="",_shared_bond=None):
             except Exception as e: errors.append(label+': '+str(e)[:100])
         if not candidates: raise ValueError('；'.join(errors))
 
-        report_stage(85, "同日PE交叉验证")
+        report_stage(85, "选择最新有效估值来源")
         x,label=max(candidates,key=lambda t:(t[0].erp.last_valid_index(),t[0].erp.count()))
-        a=x.dropna(subset=['erp']).iloc[-1]
-        peers=[float(t.loc[a.name,'pe']) for t,l in candidates if l!=label and a.name in t.index and pd.notna(t.loc[a.name,'pe']) and ('东方财富' not in l or '东方财富' not in label)]
-        if peers:
-            deviation=max(abs(v-a.pe)/a.pe for v in peers)
-            x.attrs['quality_cross']=f'同日PE最大相对差异 {deviation:.2%}'
-            if deviation<=.01: x.attrs['quality_cross']='同日PE交叉一致'
-            elif deviation>.03:
-                x.attrs['quality_notes'].append('同日PE来源差异超过3%'); x.attrs['quality_block']=True
-                if deviation>.05: x.attrs['quality_conflict']=True
         x.attrs['valuation_source']=label
         x.attrs['adjust']=adjust or '不复权'
     except Exception as e:
@@ -661,7 +617,6 @@ def chart(x,title):
     st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage','toggleSpikelines','hoverClosestCartesian','hoverCompareCartesian']})
 def summary(x):
     storage_note(x)
-    quality_note(x)
     if '历史快照' in x.attrs.get('bond_storage_status',''): st.warning('国债使用历史快照，请核对共同数据日。')
     a=x.dropna(subset=['erp']).iloc[-1]; c=st.columns(3)
     c[0].metric('ERP对应日价格',f'{a.close:,.2f}'); c[1].metric('ERP',f'{a.erp:.2f}%'); c[2].metric('历史分位',f'{a["rank"]:.1f}%' if pd.notna(a['rank']) else '样本不足')
@@ -670,7 +625,6 @@ def summary(x):
         st.caption(f'此前有效样本：{int(a.prior_count)} / 252；估值覆盖：{date_label(x.erp.first_valid_index())} 至 {date_label(a.name)}；估值来源：{x.attrs.get("valuation_source","未知")}；价格口径：{x.attrs.get("adjust","未知")}')
     age=(pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-a.name).days
     if '历史快照' in x.attrs.get('storage_status','') or '历史快照' in x.attrs.get('bond_storage_status',''): st.warning('备用历史数据，暂停当前估值信号')
-    elif quality_status(x) in ('待复核','旧数据未自检'): st.warning('数据质量待复核，暂停当前估值信号')
     elif age>7: st.warning('数据可能过期，暂停信号')
     elif pd.isna(a.z): st.info('历史样本不足或波动为零，暂无信号')
     elif a.get('prior_count',252)<252: st.warning('短历史参考：不足252个此前样本，不提供正式机会或风险信号')
@@ -680,7 +634,7 @@ def valuation_insight(x):
     v=x.dropna(subset=['erp']); a=v.iloc[-1]
     state=quality_status(x)
     age=(pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-a.name).days
-    if state in ('待复核','旧数据未自检','历史快照') or age>7 or pd.isna(a['rank']) or a.get('prior_count',252)<252 or pd.isna(a.z):
+    if state in ('历史快照',) or age>7 or pd.isna(a['rank']) or a.get('prior_count',252)<252 or pd.isna(a.z):
         return {'blocked':True,'reason':f'{state}；数据时效、历史样本或统计条件不足，暂不生成估值倾向。'}
     rank_value=float(a['rank']); z=float(a.z)
     p=x.loc[:a.name]; close=p.close
@@ -777,9 +731,9 @@ def multi_period_panel(x):
             st.write('**'+r['period']+'**：'+' ｜ '.join(f'{k} {r["mean"]+i*r["sd"]:.2f}%' for i,k in [(-2,'−2σ'),(-1,'−1σ'),(0,'均值'),(1,'+1σ'),(2,'+2σ')]))
     day=x.erp.replace([np.inf,-np.inf],np.nan).last_valid_index()
     age=(pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-day).days
-    blocked=quality_status(x) in ('待复核','旧数据未自检','历史快照') or age>7 or any('历史快照' in x.attrs.get(k,'') for k in ('storage_status','bond_storage_status'))
+    blocked=quality_status(x) in ('历史快照',) or age>7 or any('历史快照' in x.attrs.get(k,'') for k in ('storage_status','bond_storage_status'))
     eligible=[r for r in rows if r['full'] and np.isfinite(r['z'])]
-    if blocked: st.warning('数据质量或时效待确认，仅展示历史统计，暂停估值解读。')
+    if blocked: st.warning('数据时效待确认，仅展示历史统计，暂停估值解读。')
     elif len(eligible)<2: st.info('完整且有效的周期不足，暂不作多周期判断。')
     else:
         above=sum(r['delta']>0 for r in eligible); below=sum(r['delta']<0 for r in eligible)
@@ -812,7 +766,6 @@ def market_dashboard(x):
     c[0].metric('中证全指 PE-TTM',fmt(a.pe,' 倍'))
     c[1].metric('10年期国债收益率',fmt(a.bond,'%'))
     if '历史快照' in x.attrs.get('storage_status','') or '历史快照' in x.attrs.get('bond_storage_status',''): st.warning('备用历史数据，暂停当前估值信号。')
-    elif quality_status(x) in ('待复核','旧数据未自检'): st.warning('数据质量待复核，暂停当前估值信号')
     elif age>7: st.warning('共同数据日距今超过7天，暂停估值信号。')
     elif not np.isfinite(a.z): st.info('历史样本不足或标准差为零，暂无正式信号。')
     else:
@@ -1114,10 +1067,8 @@ def alert_rows(histories, threshold, today):
         r=a.get('rank',np.nan); n=a.get('prior_count',0)
         delta=a.erp-b.erp if b is not None else np.nan
         if '历史快照' in x.attrs.get('storage_status','') or '历史快照' in x.attrs.get('bond_storage_status',''): state='备用历史数据，暂停预警'
-        elif quality_status(x) in ('待复核','旧数据未自检'): state='数据质量待复核，暂停预警'
         elif age>7 or age<0: state='数据日期异常或过期'
         elif n<252 or not np.isfinite(r): state='历史样本不足'
-        elif np.isfinite(delta) and abs(delta)>=1.5: state='ERP突变，待核验'
         elif r>=threshold:
             level=95 if r>=95 else 90 if r>=90 else 80
             crossed=b is not None and b.get('prior_count',0)>=252 and np.isfinite(b.get('rank',np.nan)) and b['rank']<threshold
@@ -1405,7 +1356,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.7.9')
+st.markdown('### 股债性价比 ✨ V6.8.0')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1476,11 +1427,9 @@ def research_page(years):
         st.session_state['bt_data']=(key,x)
     saved=st.session_state.get('bt_data')
     if not saved or saved[0]!=key: return
-    quality_note(saved[1])
-    if quality_status(saved[1]) in ('待复核','旧数据未自检','历史快照'): st.warning('数据质量受限，暂停本次回测'); return
+    storage_note(saved[1])
     x=saved[1].copy().sort_index(); x=x[~x.index.duplicated(keep='last')]
-    roll=x.erp.rolling('3652D',closed='both',min_periods=253)
-    x['bt_rank']=roll.apply(lambda a:100*(np.sum(a[np.isfinite(a)]<=a[-1])-1)/(np.isfinite(a).sum()-1) if np.isfinite(a[-1]) else np.nan,raw=True)
+    x['bt_rank']=rank(x.erp,252)
     x=bands(x,252)
     valid=x.bt_rank.notna() & x.erp.notna()
     if years: valid &= x.index>=x.index.max()-pd.DateOffset(years=years)
@@ -1654,7 +1603,7 @@ def screen_page(years):
     if not histories: st.warning('历史核验全部失败，请稍后重试。'); return
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
     dates=pd.to_datetime(table['日期'],errors='coerce')
-    result=table[(table['状态'].isin(['基础自检通过','部分验证'])) & (table['ERP']>=minimum) & (table['历史分位']>=percentile) & ((today-dates).dt.days.between(0,7))].copy()
+    result=table[(table['状态'].isin(['未独立核验'])) & (table['ERP']>=minimum) & (table['历史分位']>=percentile) & ((today-dates).dt.days.between(0,7))].copy()
     st.caption('正式结果排除历史样本不足252、估值日期超过7天及核验失败的股票；各股日期可能不同。')
     if result.empty: st.info('本批候选没有满足正式条件的股票。'); return
     order=st.selectbox('排序',['历史分位','ERP'],key='screen_order'); result=result.sort_values(order,ascending=False)

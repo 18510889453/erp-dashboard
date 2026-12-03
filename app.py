@@ -251,7 +251,13 @@ import json
 from pathlib import Path
 import streamlit.components.v1 as components
 
-storage_component=components.declare_component('watch_storage',path=str(Path(__file__).parent/'watch_storage'))
+storage_component=None
+try:
+    storage_path=Path(__file__).resolve().parent/'watch_storage'
+    if (storage_path/'index.html').is_file():
+        storage_component=components.declare_component('watch_storage',path=str(storage_path))
+except Exception:
+    storage_component=None
 def normalize_watch(value):
     if not isinstance(value,dict): return {}
     return {str(c):str(g).strip()[:40] or '默认分组' for c,g in list(value.items())[:100] if re.fullmatch(r'\d{6}',str(c)) and isinstance(g,str)}
@@ -262,15 +268,31 @@ def save_watch(data):
     st.session_state['watch_revision']=st.session_state.get('watch_revision',0)+1
     st.query_params['watch']=','.join(st.session_state['watch_data'])
 
+def init_watch_fallback():
+    st.session_state.setdefault('watch_data',{c:'默认分组' for c in codes(st.query_params.get('watch',''))[:100]})
+    st.session_state['watch_provisional']=True
+
 def init_watch():
     pending=st.session_state.get('watch_pending')
     revision=st.session_state.get('watch_revision',0)
-    reply=storage_component(pending=pending,revision=revision,key='watch_storage',default=None)
-    if reply is None:
-        st.caption('正在读取本机收藏…'); st.stop()
+    reply=None
+    if storage_component is not None:
+        try:
+            reply=storage_component(pending=pending,revision=revision,key='watch_storage',default=None)
+        except Exception:
+            reply={'ok':False}
+    else:
+        reply={'ok':False}
+    if not isinstance(reply,dict):
+        if 'watch_data' not in st.session_state:
+            st.caption('正在读取本机收藏…')
+        reply={'ok':False} if reply is not None else {'ok':True,'data':None}
+        if 'watch_data' not in st.session_state:
+            return init_watch_fallback()
+        return
     if not reply.get('ok'):
         st.warning('浏览器收藏存储不可用，请保存网址或导出备份。')
-    if 'watch_data' not in st.session_state:
+    if 'watch_data' not in st.session_state or (st.session_state.pop('watch_provisional',False) and pending is None):
         stored=reply.get('data') if reply.get('ok') else None
         data=normalize_watch(stored) if stored is not None else {c:'默认分组' for c in codes(st.query_params.get('watch',''))[:100]}
         # Explicit URL can import older favorites without deleting local ones.
@@ -300,7 +322,7 @@ def favorite_button(code,key):
 
 def watch_page(years):
     pool=favorites()
-    st.caption('收藏保存在当前浏览器；清除网站数据或更换设备可能丢失，请定期备份。关闭网页后不会后台运行。')
+    st.caption('浏览器存储可用时自动保存收藏；若不可用，请保存带收藏参数的网址并导出备份。关闭网页后不会后台运行。')
     data=st.session_state['watch_data']
     with st.expander('收藏管理与备份'):
         st.download_button('导出收藏备份',json.dumps(data,ensure_ascii=False,indent=2),'watchlist.json',mime='application/json')
@@ -364,7 +386,7 @@ def watch_page(years):
     else: st.warning('该股票本次未获取有效行情，可手动刷新。')
 
 init_watch()
-st.markdown('### 股债性价比 V5.8')
+st.markdown('### 股债性价比 V5.8.1')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 mode=st.radio('功能',['大盘','个股','批量导入','我的自选','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')

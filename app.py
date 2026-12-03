@@ -938,23 +938,43 @@ def typed_candidates(raw,names):
         if n in raw: out.add('etf:'+c)
     return sorted(out),sorted(missing)
 
-@st.cache_data(ttl=900,show_spinner=False)
 def security_history(kind,code):
-    if kind=='etf':
-        raw=ak.fund_etf_hist_em(symbol=code,period='daily',start_date=START,end_date=pd.Timestamp.now().strftime('%Y%m%d'),adjust='')
-        p=clean(raw,{'日期':'date','收盘':'close'})
-    else:
-        symbol=('sz' if code.startswith('399') else 'sh')+code
-        p=direct_sina(symbol)
+    if kind not in ('etf','idx') or not re.fullmatch(r'\d{6}',code): raise ValueError('证券类型或代码无效')
+    symbol=('sz' if (code.startswith(('15','16')) if kind=='etf' else code.startswith('399')) else 'sh')+code
+    end=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
-    return p.loc[p.date<today].set_index('date').sort_index()
+    mapping={'date':'date','close':'close'}
+    if kind=='etf':
+        sources=[('新浪基金日线',lambda:clean(ak.fund_etf_hist_sina(symbol=symbol),mapping)),('新浪原始API',lambda:direct_sina(symbol)),('腾讯原始API',lambda:direct_qq_price(symbol,'')),('东方财富基金日线',lambda:clean(ak.fund_etf_hist_em(symbol=code,period='daily',start_date=START,end_date=end,adjust=''),{'日期':'date','收盘':'close'}))]
+    else:
+        sources=[('新浪原始API',lambda:direct_sina(symbol)),('新浪指数日线',lambda:clean(ak.index_zh_daily_sina(symbol=symbol),mapping)),('腾讯指数日线',lambda:clean(ak.index_zh_daily_tx(symbol=symbol,start_date=START,end_date=end),mapping)),('腾讯原始API',lambda:direct_qq_price(symbol,''))]
+    def fetch():
+        errors=[]; stale=[]
+        for i,(label,fn) in enumerate(sources):
+            report_stage(10+i*20,'尝试 '+label)
+            try:
+                p=fn().dropna(subset=['close']); p=p.loc[(p.date<today)&(p.date>=pd.Timestamp('2013-01-01'))].sort_values('date')
+                if p.empty or not p.close.gt(0).all(): raise ValueError('无有效行情')
+                p.attrs.update(price_source=label,source_attempts=errors.copy())
+                if (today-p.date.max()).days<=7: return p
+                stale.append(p); errors.append(label+'：行情日期较旧')
+            except Exception as e: errors.append(label+'：'+str(e)[:100])
+        if stale:
+            p=max(stale,key=lambda q:q.date.max()); p.attrs['source_attempts']=errors; return p
+        raise RuntimeError('行情接口均失败：'+'；'.join(errors))
+    report_stage(5,'检查证券历史缓存')
+    p=snapshot('security:'+kind+':'+code,fetch,column='close')
+    attrs=dict(p.attrs); p=p.set_index('date').sort_index(); p.attrs=attrs
+    return p
 
 def index_valuation(code):
+    p=security_history('idx',code)
+    report_stage(85,'获取指数估值及国债')
     raw=index_data(code)
     pe=clean(raw,{'日期':'date','滚动市盈率':'pe'})
-    p=security_history('idx',code).reset_index()
-    x=finish(combine(p,pe,bond()))
-    x.attrs.update(price_source='新浪指数',valuation_source='中证指数',adjust='指数点位')
+    x=finish(combine(p.reset_index(),pe,bond()))
+    x.attrs.update(price_source=p.attrs.get('price_source','未知'),valuation_source='中证指数',adjust='指数点位')
+    if '历史快照' in p.attrs.get('storage_status',''): x.attrs['storage_status']=p.attrs['storage_status']
     return x
 
 def security_panel(key,years):
@@ -964,7 +984,12 @@ def security_panel(key,years):
     p=with_progress(lambda:security_history(kind,code))
     if p.empty: st.warning('暂无有效行情'); return
     st.metric('最新收盘价' if kind=='etf' else '最新指数点位',f'{p.close.iloc[-1]:.3f}')
-    st.caption('行情日期：'+date_label(p.index[-1]))
+    st.caption('行情日期：'+date_label(p.index[-1])+' · '+p.attrs.get('price_source','未知来源'))
+    storage_note(p)
+    if (pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-p.index[-1]).days>7: st.warning('行情日期较旧，仅供历史参考。')
+    with st.expander('行情接口尝试记录'):
+        for msg in p.attrs.get('source_attempts',[]): st.write(msg)
+        st.caption('最终来源：'+p.attrs.get('price_source','未知'))
     view=p.loc[p.index>=p.index.max()-pd.DateOffset(years=years)] if years else p
     f=go.Figure(go.Scatter(x=view.index,y=view.close,name=title,line=dict(color='#E05260'))); time_axis(f); f.update_layout(height=360,template='plotly_white'); st.plotly_chart(f,use_container_width=True)
     target=code if kind=='idx' else ETF_TRACK.get(code)
@@ -1572,7 +1597,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.0.0')
+st.markdown('### 股债性价比 ✨ V7.0.1')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)

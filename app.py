@@ -571,11 +571,113 @@ def cloud_request(path, method='GET', payload=None, token=None, params=None, pre
     if not r.ok: raise RuntimeError(f'云端请求失败（HTTP {r.status_code}）')
     return r.json() if r.content else None
 
+# Remembered login: opaque browser key, server-side credentials, fixed 30-day lifetime.
+import secrets
+import hashlib
+import streamlit.components.v1 as components
+
+LOGIN_DB=DB_PATH.with_name('erp_login_sessions.sqlite3')
+LOGIN_LOCK=Lock()
+LOGIN_HTML=r"""<!doctype html><html><body><script>
+const send=(type,extra={})=>parent.postMessage({isStreamlitMessage:true,type,...extra},'*');
+let last='';
+window.addEventListener('message',e=>{
+ if(e.source!==parent||e.data.type!=='streamlit:render')return;
+ const a=e.data.args||{}; let out;
+ try {
+  const k='erp_login_v656';
+  if(a.op==='write')localStorage.setItem(k,a.token);
+  if(a.op==='clear')localStorage.removeItem(k);
+  out={op:a.op,nonce:a.nonce||'',token:localStorage.getItem(k)||'',ok:true};
+ } catch(err){out={op:a.op,nonce:a.nonce||'',token:'',ok:false};}
+ const v=JSON.stringify(out); if(v!==last){last=v;send('streamlit:setComponentValue',{value:out,dataType:'json'});}
+ send('streamlit:setFrameHeight',{height:0});
+});
+send('streamlit:componentReady',{apiVersion:1});send('streamlit:setFrameHeight',{height:0});
+</script></body></html>"""
+
+def login_component():
+    folder=Path(__file__).resolve().parent/'erp_login_component'
+    folder.mkdir(exist_ok=True)
+    f=folder/'index.html'
+    if not f.exists() or f.read_text()!=LOGIN_HTML: f.write_text(LOGIN_HTML)
+    return components.declare_component('erp_remember_login',path=str(folder))
+
+def login_db():
+    fd=os.open(str(LOGIN_DB),os.O_CREAT|os.O_RDWR,0o600); os.close(fd)
+    con=sqlite3.connect(str(LOGIN_DB),timeout=15)
+    con.execute('CREATE TABLE IF NOT EXISTS sessions (digest TEXT PRIMARY KEY, auth TEXT NOT NULL, expires REAL NOT NULL)')
+    con.execute('DELETE FROM sessions WHERE expires<=?',(time.time(),)); con.commit()
+    return con
+
+def login_digest(token): return hashlib.sha256(token.encode()).hexdigest()
+
+def remember_create(auth):
+    token=secrets.token_urlsafe(32)
+    with closing(login_db()) as con, con:
+        con.execute('INSERT INTO sessions VALUES (?,?,?)',(login_digest(token),json.dumps(auth),time.time()+30*86400))
+    return token
+
+def remember_read(token):
+    if not isinstance(token,str) or not re.fullmatch(r'[A-Za-z0-9_-]{43}',token): return None
+    with closing(login_db()) as con:
+        row=con.execute('SELECT auth FROM sessions WHERE digest=? AND expires>?',(login_digest(token),time.time())).fetchone()
+    return json.loads(row[0]) if row else None
+
+def remember_delete(token):
+    if token:
+        with closing(login_db()) as con, con: con.execute('DELETE FROM sessions WHERE digest=?',(login_digest(token),))
+
+def refresh_auth(a):
+    fresh=cloud_request('/auth/v1/token','POST',{'refresh_token':a['refresh_token']},params={'grant_type':'refresh_token'})
+    a.update(access_token=fresh['access_token'],refresh_token=fresh['refresh_token'],expiry=time.time()+fresh.get('expires_in',3600))
+    return a
+
+def remember_bridge():
+    ss=st.session_state
+    pending=ss.get('remember_pending')
+    op,token,nonce=pending if pending else ('read','','')
+    try: result=login_component()(op=op,token=token,nonce=nonce,key='erp_login_bridge',default=None)
+    except Exception:
+        ss.pop('remember_pending',None); ss['remember_checked']=True
+        st.caption('本机登录保存不可用，本次仍可登录。'); return
+    if pending:
+        if not isinstance(result,dict) or result.get('nonce')!=nonce: st.stop()
+        ss.pop('remember_pending',None); ss['remember_checked']=True
+        if not result.get('ok') or (op=='write' and result.get('token')!=token):
+            if op=='write': remember_delete(token); ss.pop('remember_key',None)
+            st.warning('浏览器未能保存登录状态。')
+        return
+    if ss.get('remember_checked'): return
+    if result is None:
+        if st.button('跳过自动恢复',key='skip_remember'): ss['remember_checked']=True; st.rerun()
+        st.stop()
+    ss['remember_checked']=True
+    token=result.get('token','') if isinstance(result,dict) else ''
+    if token and 'cloud_auth' not in ss:
+        try:
+            a=remember_read(token)
+            if a:
+                ss['remember_key']=token; ss['cloud_auth']=a
+                cloud_token()
+                cloud_request('/auth/v1/user',token=ss['cloud_auth']['access_token'])
+        except Exception:
+            ss.pop('cloud_auth',None); ss.pop('remember_key',None)
+            st.warning('自动恢复未成功，请重新登录。')
+
 def cloud_token():
     ss=st.session_state; a=ss['cloud_auth']
-    if time.time()>=a['expiry']-60:
-        fresh=cloud_request('/auth/v1/token','POST',{'refresh_token':a['refresh_token']},params={'grant_type':'refresh_token'})
-        a.update(access_token=fresh['access_token'],refresh_token=fresh['refresh_token'],expiry=time.time()+fresh.get('expires_in',3600))
+    token=ss.get('remember_key')
+    if token:
+        with LOGIN_LOCK:
+            current=remember_read(token)
+            if current is None: raise RuntimeError('登录已过期，请退出后重新登录')
+            a.update(current)
+            if time.time()>=a['expiry']-60:
+                refresh_auth(a)
+                with closing(login_db()) as con, con:
+                    con.execute('UPDATE sessions SET auth=? WHERE digest=?',(json.dumps(a),login_digest(token)))
+    elif time.time()>=a['expiry']-60: refresh_auth(a)
     return a['access_token']
 
 def cloud_load():
@@ -595,6 +697,7 @@ def account_panel():
     if not cloud_config():
         st.warning('云端连接未配置或格式不正确，游客收藏仅在当前会话有效。')
         return
+    remember_bridge()
     if 'cloud_auth' in ss:
         if 'cloud_loaded' not in ss:
             try:
@@ -608,7 +711,9 @@ def account_panel():
             if st.button('退出账号',key='cloud_logout'):
                 try: cloud_request('/auth/v1/logout','POST',token=cloud_token())
                 except Exception: pass
-                ss.clear(); st.query_params.clear(); st.rerun()
+                token=ss.get('remember_key'); remember_delete(token)
+                ss.clear(); st.query_params.clear()
+                ss['remember_pending']=('clear','',secrets.token_hex(12)); st.rerun()
             if st.button('同步其他设备的收藏',key='cloud_reload'):
                 try: ss['watch_data']=cloud_load(); ss.pop('watch_result',None); st.rerun()
                 except Exception: st.error('同步失败，保留当前收藏。')
@@ -617,6 +722,7 @@ def account_panel():
         action=st.radio('操作',['登录','注册'],horizontal=True,key='cloud_action')
         with st.form('cloud_login_form'):
             email=st.text_input('邮箱'); password=st.text_input('密码',type='password')
+            remember=st.checkbox('保持登录状态（30天）',value=True)
             submit=st.form_submit_button(action)
         if submit:
             if not email.strip() or len(password)<8: st.warning('请输入邮箱和至少8位密码。')
@@ -629,6 +735,12 @@ def account_panel():
                         a=cloud_request('/auth/v1/token','POST',{'email':email.strip(),'password':password},params={'grant_type':'password'})
                         ss.clear(); st.query_params.clear()
                         ss['cloud_auth']={'uid':a['user']['id'],'email':a['user'].get('email',email),'access_token':a['access_token'],'refresh_token':a['refresh_token'],'expiry':time.time()+a.get('expires_in',3600)}
+                        ss['remember_checked']=True
+                        if remember:
+                            try:
+                                token=remember_create(ss['cloud_auth']); ss['remember_key']=token
+                                ss['remember_pending']=('write',token,secrets.token_hex(12))
+                            except Exception: st.warning('本机登录保存失败，本次登录仍有效。')
                         st.rerun()
                 except Exception: st.error('认证未成功，请检查邮箱、密码、邮箱验证状态或网络。')
         if st.button('游客访问',key='cloud_guest'): ss['guest_mode']=True; st.rerun()
@@ -857,7 +969,7 @@ def compare_page(years):
 
 account_panel()
 init_watch()
-st.markdown('### 股债性价比 V6.5.2')
+st.markdown('### 股债性价比 V6.5.6')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1115,12 +1227,14 @@ def screen_page(years):
     code=st.selectbox('选择股票查看走势',result['代码'].tolist(),format_func=lambda c:f'{names[c]} ({c})',key='screen_detail')
     favorite_button(code,'screen_favorite'); show(histories[code],names[code],years)
 
-NAV = {'行情与自选':['大盘','个股','我的自选','批量导入'], '研究与筛选':['估值对比','历史回测','全市场选股','估值预警'], '系统工具':['数据源状态','历史数据库']}
-nav_left, nav_right = st.columns(2)
-with nav_left:
-    category=st.selectbox('功能分类',list(NAV),key='nav_category',label_visibility='collapsed')
-with nav_right:
-    mode=st.selectbox('功能页面',NAV[category],key='nav_page_'+category,label_visibility='collapsed')
+NAV = {'股票选择':['个股','批量导入'], '研究与筛选':['估值对比','历史回测','全市场选股','估值预警'], '系统工具':['数据源状态','历史数据库']}
+if 'nav_primary_v654' not in st.session_state:
+    st.session_state['nav_primary_v654']='我的自选'
+primary=st.radio('快捷导航',['大盘','股票选择','我的自选','研究与筛选','系统工具'],horizontal=True,key='nav_primary_v654',label_visibility='collapsed')
+if primary in ('大盘','我的自选'):
+    mode=primary
+else:
+    mode=st.selectbox('功能页面',NAV[primary],key='nav_v654_'+primary,label_visibility='collapsed')
 years=st.session_state.get('chart_years',0)
 if mode not in NAV['系统工具']:
     range_col, refresh_col=st.columns([3,2])

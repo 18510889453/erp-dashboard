@@ -1091,12 +1091,12 @@ def compare_page(years):
 
 
 def red_divider():
-    st.markdown('<hr aria-hidden="true" style="border:0;height:1px;background:#e76b70;margin:0.25rem 0;opacity:0.8;">', unsafe_allow_html=True)
+    st.markdown('<hr aria-hidden="true" style="border:0;height:3px;background:#E05260;margin:0.25rem 0;opacity:1;border-radius:2px;">', unsafe_allow_html=True)
 
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.6.5')
+st.markdown('### 股债性价比 ✨ V6.6.6')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)

@@ -1450,13 +1450,27 @@ def external_import_page():
 def watch_page(years):
     if st.session_state.get("ext_notice"): st.success(st.session_state.pop("ext_notice"))
     external_import_page()
-    typed=[c for c in st.session_state.get('watch_data',{}) if ':' in c]
-    if typed:
-        st.markdown('#### ETF / 指数收藏')
+    data=st.session_state['watch_data']
+    pools={'股票':favorites(),'ETF':[c for c in data if c.startswith('etf:')],'指数':[c for c in data if c.startswith('idx:')]}
+    category=st.radio('收藏分类',list(pools),horizontal=True,key='watch_category',format_func=lambda c:f'{c} ({len(pools[c])})')
+    if category!='股票':
+        pool=pools[category]
+        st.caption(f'已收藏 {len(pool)} 个{category} · '+('☁️ 云端账号保存' if 'cloud_auth' in st.session_state else '游客临时收藏'))
+        if not pool:
+            st.info(f'暂无{category}收藏，可通过上方导入添加。'); return
         names=typed_names({})
-        selected=st.selectbox('选择ETF或指数', ['']+typed,format_func=lambda c:names.get(c,c) if c else '请选择',key='typed_watch')
+        with st.expander('分组筛选'):
+            group=st.selectbox('查看分组',['全部分组']+sorted(set(data[c] for c in pool)),key='typed_group_'+category)
+        visible=[c for c in pool if group=='全部分组' or data[c]==group]
+        if not visible: st.info('此分组暂无品种'); return
+        selected=st.selectbox('选择'+category,['']+visible,format_func=lambda c:f'{names.get(c,c.split(":")[1])} ({c.split(":")[1]})' if c else '请选择',key='typed_watch_'+category)
         if selected:
+            with st.expander('管理收藏分组'):
+                new_group=st.text_input('移动至分组',value=data[selected],max_chars=40,key='group_'+selected)
+                if st.button('保存分组',key='save_group_'+selected):
+                    updated=data.copy(); updated[selected]=new_group.strip() or '默认分组'; save_watch(updated); st.rerun()
             security_panel(selected,years)
+        return
     pool=favorites()
     if 'cloud_auth' in st.session_state: st.caption(f'已收藏 {len(pool)} 只股票 · ☁️ 云端账号保存')
     else: st.caption(f'已收藏 {len(pool)} 只股票 · 游客临时收藏，登录后使用云端收藏')
@@ -1468,7 +1482,7 @@ def watch_page(years):
     table.insert(0,'名称',table['代码'].map(names).fillna(table['代码']))
     table['分组']=table['代码'].map(data)
     with st.expander('分组与排序'):
-        group=st.selectbox('查看分组',['全部分组']+sorted(set(data.values())),key='watch_group')
+        group=st.selectbox('查看分组',['全部分组']+sorted(set(data[c] for c in pool)),key='watch_group')
         order=st.selectbox('自选排序',['收藏顺序','ERP','历史分位','ERP日变化','分位日变化'],key='watch_order')
     if order in table: table=table.sort_values(order,ascending=False,na_position='last')
     else: table=table.set_index('代码').reindex(pool).reset_index()
@@ -1597,7 +1611,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.0.1')
+st.markdown('### 股债性价比 ✨ V7.0.2')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)

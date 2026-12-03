@@ -53,6 +53,7 @@ def combine(price,pe,bond,pb=None):
     x=price.merge(pe,on='date',how='left').merge(bond,on='date',how='left').sort_values('date').set_index('date')
     if pb is not None: x=x.join(pb.set_index('date'),how='left')
     x.attrs['bond_source']=bond.attrs.get('bond_source','未知')
+    x.attrs['bond_storage_status']=bond.attrs.get('storage_status','')
     x['pe']=x.pe.where(x.pe>0); x['bond']=x.bond.where(x.bond.between(-5,20)); x['erp']=100/x.pe-x.bond
     x['rank']=rank(x.erp); x['pe_rank']=rank(x.pe)
     if 'pb' in x: x['pb_rank']=rank(x.pb.where(x.pb>0))
@@ -219,8 +220,89 @@ def data_health_page():
     if rows: st.dataframe(pd.DataFrame(rows,columns=['接口','请求状态','耗时（秒）','北京时间']),hide_index=True)
     else: st.info('尚无请求记录，请先查询大盘或个股。')
 
-@st.cache_data(ttl=3600,show_spinner=False)
-def bond():
+# V6.4: durable-on-disk snapshots, isolated by instrument and adjustment.
+import sqlite3
+from contextlib import closing
+import os
+import json
+from io import StringIO
+from pathlib import Path
+
+DB_PATH=Path(os.environ.get('ERP_DB_PATH',str(Path(__file__).resolve().parent/'erp_history.sqlite3')))
+
+def db_connect():
+    DB_PATH.parent.mkdir(parents=True,exist_ok=True)
+    con=sqlite3.connect(str(DB_PATH),timeout=15)
+    con.execute('CREATE TABLE IF NOT EXISTS history_v1 (key TEXT PRIMARY KEY, payload TEXT NOT NULL, attrs TEXT NOT NULL, saved REAL NOT NULL, checked REAL NOT NULL, last_day TEXT NOT NULL, samples INTEGER NOT NULL)')
+    return con
+
+def db_read(key):
+    try:
+        with closing(db_connect()) as con, con:
+            row=con.execute('SELECT payload,attrs,saved,checked,last_day,samples FROM history_v1 WHERE key=?',(key,)).fetchone()
+        if row is None: return None
+        x=pd.read_json(StringIO(row[0]),orient='table')
+        x.attrs=json.loads(row[1]); return x,*row[2:]
+    except Exception: return None
+
+def db_write(key,x,last_day,samples):
+    try:
+        now=time.time()
+        with closing(db_connect()) as con, con:
+            con.execute('INSERT INTO history_v1 VALUES (?,?,?,?,?,?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload,attrs=excluded.attrs,saved=excluded.saved,checked=excluded.checked,last_day=excluded.last_day,samples=excluded.samples WHERE excluded.last_day>=history_v1.last_day AND excluded.samples>=history_v1.samples',(key,x.to_json(orient='table',date_format='iso',double_precision=15),json.dumps(x.attrs,ensure_ascii=False,default=str),now,now,last_day,samples))
+        return True
+    except Exception: return False
+
+def db_expire():
+    try:
+        with closing(db_connect()) as con, con: con.execute('UPDATE history_v1 SET checked=0')
+    except Exception: pass
+
+def snapshot(key,fetch,ttl=900,column='erp'):
+    old=db_read(key)
+    def cached(reason):
+        x=old[0].copy(); x.attrs.update(storage_status=reason,storage_saved_at=pd.Timestamp(old[1],unit='s',tz='UTC').tz_convert('Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')); return x
+    if old and time.time()-old[2]<ttl: return cached('数据库缓存')
+    try:
+        x=fetch(); valid=x[column].dropna()
+        if '历史快照' in x.attrs.get('bond_storage_status',''):
+            if old: return cached('国债在线请求失败，使用历史快照')
+            x.attrs['storage_status']='国债使用历史快照'; return x
+        if valid.empty: raise ValueError('无有效数据')
+        last=pd.Timestamp(valid.index.max() if column=='erp' else x.loc[valid.index,'date'].max()).strftime('%Y-%m-%d')
+        n=len(valid)
+        if old and (last<old[3] or n<old[4]):
+            return cached('在线数据覆盖退化，使用历史快照')
+        x.attrs['storage_status']='在线更新'
+        if not db_write(key,x,last,n): x.attrs['storage_status']='在线更新（数据库写入失败）'
+        return x
+    except Exception:
+        if old: return cached('在线请求失败，使用历史快照')
+        raise
+
+def storage_note(x):
+    status=x.attrs.get('storage_status','')
+    if '历史快照' in status: st.warning(status+'；保存时间：'+x.attrs.get('storage_saved_at','未知')+'。非最新在线数据。')
+    elif status: st.caption('数据读取方式：'+status)
+
+def database_page():
+    st.subheader('历史数据库')
+    st.caption('SQLite 本地历史快照；云服务器重启或重新部署可能丢失。不是永久云数据库。')
+    try:
+        with closing(db_connect()) as con, con:
+            rows=con.execute('SELECT key,last_day,samples,saved FROM history_v1 ORDER BY saved DESC').fetchall()
+        table=pd.DataFrame(rows,columns=['数据项目','最近有效日期','有效样本','保存时间'])
+        st.metric('已保存数据项目',len(table))
+        if len(table):
+            table['保存时间']=pd.to_datetime(table['保存时间'],unit='s',utc=True).dt.tz_convert('Asia/Shanghai').dt.strftime('%Y/%m/%d %H:%M:%S')
+            st.dataframe(table,hide_index=True)
+            key=st.selectbox('导出历史快照',table['数据项目'].tolist())
+            record=db_read(key)
+            if record: st.download_button('下载历史 CSV',record[0].to_csv().encode('utf-8-sig'),key.replace(':','_')+'.csv')
+        else: st.info('首次查询大盘或个股后自动保存。')
+    except Exception as e: st.warning('数据库不可用：'+str(e))
+
+def bond_online():
     errors=[]
     try: return direct_bond()
     except Exception as e: errors.append(str(e)[:100])
@@ -239,8 +321,7 @@ def index_data(code):
     raw=ak.index_hist_csindex(symbol=code,start_date=START,end_date=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d'))
     if raw.empty or not raw['指数代码'].astype(str).str.zfill(6).eq(code).all(): raise ValueError('指数身份无法核验')
     return raw
-@st.cache_data(ttl=900,show_spinner=False)
-def market():
+def market_online():
 
     try:
         price=direct_sina('sh000001'); price_source='新浪原始API'
@@ -314,8 +395,7 @@ def valuation(code,label,day):
         return clean(call_api(['stock_a_indicator_lg','stock_a_valuation_lg'],symbol=code),{'trade_date':'date','pe_ttm':'pe'})
     return clean(call_api(['stock_value_em'],symbol=code),{'数据日期':'date','PE(TTM)':'pe'})
 
-@st.cache_data(ttl=900,show_spinner=False)
-def stock(code,adjust="",_shared_bond=None):
+def stock_online(code,adjust="",_shared_bond=None):
 
     p,source=stock_price(code,adjust)
     try:
@@ -339,6 +419,15 @@ def stock(code,adjust="",_shared_bond=None):
     x.attrs['price_source']=source
     x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y/%m/%d %H:%M:%S')
     return x
+def bond():
+    return snapshot('bond:10Y',bond_online,3600,'bond')
+
+def market():
+    return snapshot('market:000985',market_online)
+
+def stock(code,adjust="",_shared_bond=None):
+    return snapshot('stock:'+code+':'+(adjust or 'raw'),lambda:stock_online(code,adjust,_shared_bond))
+
 def date_label(value):
     d=pd.Timestamp(value)
     return f'{d.year}/{d.month}/{d.day}'
@@ -368,13 +457,16 @@ def chart(x,title):
     st.caption('左右拖动时间轴；使用 + / − 横向缩放，重置恢复全部时间范围。')
     st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage','toggleSpikelines','hoverClosestCartesian','hoverCompareCartesian']})
 def summary(x):
+    storage_note(x)
+    if '历史快照' in x.attrs.get('bond_storage_status',''): st.warning('国债使用历史快照，请核对共同数据日。')
     a=x.dropna(subset=['erp']).iloc[-1]; c=st.columns(3)
     c[0].metric('共同数据日价格',f'{a.close:,.2f}'); c[1].metric('ERP',f'{a.erp:.2f}%'); c[2].metric('历史分位',f'{a["rank"]:.1f}%' if pd.notna(a['rank']) else '样本不足')
     st.caption(f"共同数据日：{date_label(a.name)}｜有效样本 {x.erp.count()}｜不含当日数据")
     if 'prior_count' in x:
         st.caption(f'此前有效样本：{int(a.prior_count)} / 252；估值覆盖：{date_label(x.erp.first_valid_index())} 至 {date_label(a.name)}；估值来源：{x.attrs.get("valuation_source","未知")}；价格口径：{x.attrs.get("adjust","未知")}')
     age=(pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-a.name).days
-    if age>7: st.warning('数据可能过期，暂停信号')
+    if '历史快照' in x.attrs.get('storage_status','') or '历史快照' in x.attrs.get('bond_storage_status',''): st.warning('备用历史数据，暂停当前估值信号')
+    elif age>7: st.warning('数据可能过期，暂停信号')
     elif pd.isna(a.z): st.info('历史样本不足或波动为零，暂无信号')
     elif a.get('prior_count',252)<252: st.warning('短历史参考：不足252个此前样本，不提供正式机会或风险信号')
     else: st.info('机会观察区' if a.z>=1 else '风险观察区' if a.z<=-1 else '正常估值区')
@@ -399,7 +491,8 @@ def market_dashboard(x):
     c=st.columns(2)
     c[0].metric('中证全指 PE-TTM',fmt(a.pe,' 倍'))
     c[1].metric('10年期国债收益率',fmt(a.bond,'%'))
-    if age>7: st.warning('共同数据日距今超过7天，暂停估值信号。')
+    if '历史快照' in x.attrs.get('storage_status','') or '历史快照' in x.attrs.get('bond_storage_status',''): st.warning('备用历史数据，暂停当前估值信号。')
+    elif age>7: st.warning('共同数据日距今超过7天，暂停估值信号。')
     elif not np.isfinite(a.z): st.info('历史样本不足或标准差为零，暂无正式信号。')
     else:
         state='机会观察区' if a.z>=1 else '风险观察区' if a.z<=-1 else '正常估值区'
@@ -511,7 +604,7 @@ def monitor_data(pool, refresh=False, interval=3600):
                 x=stock(c,_shared_bond=shared); a=x.dropna(subset=['erp']).iloc[-1]
                 prev=x.dropna(subset=['erp']).iloc[:-1]
                 b=prev.iloc[-1] if len(prev) else None
-                return c,x,{'代码':c,'ERP':a.erp,'历史分位':a['rank'],'ERP日变化':a.erp-b.erp if b is not None else np.nan,'分位日变化':a['rank']-b['rank'] if b is not None else np.nan,'日期':date_label(a.name),'状态':'成功'}
+                return c,x,{'代码':c,'ERP':a.erp,'历史分位':a['rank'],'ERP日变化':a.erp-b.erp if b is not None else np.nan,'分位日变化':a['rank']-b['rank'] if b is not None else np.nan,'日期':date_label(a.name),'状态':x.attrs.get('storage_status','成功')}
             except Exception as e:
                 return c,None,{'代码':c,'状态':str(e)[:120]}
         with ThreadPoolExecutor(max_workers=min(5,len(pool))) as executor:
@@ -530,7 +623,8 @@ def alert_rows(histories, threshold, today):
         age=(today-pd.Timestamp(a.name).normalize()).days
         r=a.get('rank',np.nan); n=a.get('prior_count',0)
         delta=a.erp-b.erp if b is not None else np.nan
-        if age>7 or age<0: state='数据日期异常或过期'
+        if '历史快照' in x.attrs.get('storage_status','') or '历史快照' in x.attrs.get('bond_storage_status',''): state='备用历史数据，暂停预警'
+        elif age>7 or age<0: state='数据日期异常或过期'
         elif n<252 or not np.isfinite(r): state='历史样本不足'
         elif np.isfinite(delta) and abs(delta)>=1.5: state='ERP突变，待核验'
         elif r>=threshold:
@@ -922,7 +1016,7 @@ def screen_page(years):
         def fetch(c):
             try:
                 x=stock(c,_shared_bond=shared); a=x.dropna(subset=['erp']).iloc[-1]
-                return c,x,{'代码':c,'ERP':a.erp,'历史分位':a['rank'] if a.get('prior_count',0)>=252 else np.nan,'日期':date_label(a.name),'状态':'成功','估值来源':x.attrs.get('valuation_source','')}
+                return c,x,{'代码':c,'ERP':a.erp,'历史分位':a['rank'] if a.get('prior_count',0)>=252 else np.nan,'日期':date_label(a.name),'状态':x.attrs.get('storage_status','成功'),'估值来源':x.attrs.get('valuation_source','')}
             except Exception as e: return c,None,{'代码':c,'状态':str(e)[:150]}
         pool=candidates['代码'].tolist()
         with ThreadPoolExecutor(max_workers=3) as ex:
@@ -946,7 +1040,7 @@ def screen_page(years):
     if not histories: st.warning('历史核验全部失败，请稍后重试。'); return
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
     dates=pd.to_datetime(table['日期'],errors='coerce')
-    result=table[(table['状态']=='成功') & (table['ERP']>=minimum) & (table['历史分位']>=percentile) & ((today-dates).dt.days.between(0,7))].copy()
+    result=table[(table['状态'].isin(['成功','在线更新','数据库缓存','在线更新（数据库写入失败）'])) & (table['ERP']>=minimum) & (table['历史分位']>=percentile) & ((today-dates).dt.days.between(0,7))].copy()
     st.caption('正式结果排除历史样本不足252、估值日期超过7天及核验失败的股票；各股日期可能不同。')
     if result.empty: st.info('本批候选没有满足正式条件的股票。'); return
     order=st.selectbox('排序',['历史分位','ERP'],key='screen_order'); result=result.sort_values(order,ascending=False)
@@ -957,9 +1051,11 @@ def screen_page(years):
     code=st.selectbox('选择股票查看走势',result['代码'].tolist(),format_func=lambda c:f'{names[c]} ({c})',key='screen_detail')
     favorite_button(code,'screen_favorite'); show(histories[code],names[code],years)
 
-mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测','全市场选股','估值预警','数据源状态'],horizontal=True,label_visibility='collapsed')
+st.caption('V6.4 · 历史数据库增强版')
+mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测','全市场选股','估值预警','数据源状态','历史数据库'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
 if st.button('立即刷新'):
+    db_expire()
     st.cache_data.clear()
     st.session_state.pop('batch_result',None)
     st.session_state.pop('watch_result',None)
@@ -1010,7 +1106,7 @@ def main():
                     try:
                         x=stock(code,_shared_bond=shared)
                         a=x.dropna(subset=['erp']).iloc[-1]
-                        return {'代码':code,'日期':str(date_label(a.name)),'ERP':a.erp,'历史分位':a['rank'],'状态':'历史数据','耗时(秒)':round(time.monotonic()-tick,2),'行情来源':x.attrs.get('price_source',''),'估值来源':x.attrs.get('valuation_source','')},x
+                        return {'代码':code,'日期':str(date_label(a.name)),'ERP':a.erp,'历史分位':a['rank'],'状态':x.attrs.get('storage_status','历史数据'),'耗时(秒)':round(time.monotonic()-tick,2),'行情来源':x.attrs.get('price_source',''),'估值来源':x.attrs.get('valuation_source','')},x
                     except Exception as e:
                         return {'代码':code,'状态':str(e)[:150],'耗时(秒)':round(time.monotonic()-tick,2)},None
                 with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -1053,6 +1149,8 @@ def main():
                     favorite_button(code,'batch_favorite')
                     show(histories[code],names.get(code,code),years)
 
+        elif mode=='历史数据库':
+            database_page()
         elif mode=='数据源状态':
             data_health_page()
         elif mode=='估值预警':

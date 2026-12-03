@@ -846,6 +846,7 @@ def show(x,title,years):
     except Exception: st.warning('智能分析暂不可用，原始行情与图表仍可查看。')
     if 'prior_count' in x and x.attrs.get('stock_code'):
         code=x.attrs['stock_code']
+        score_panel(x,code)
         last=x.erp.last_valid_index()
         if last is None or last<x.close.last_valid_index(): alternative_panel(code,x)
         elif st.checkbox('查看PB / PS替代估值',key='alt_toggle_'+code): alternative_panel(code,x)
@@ -910,9 +911,106 @@ def with_progress(fetch):
     finally:
         _progress_callback.reset(token)
 
+# Typed identifiers keep index codes separate from ordinary shares.
+INDEX_NAMES={'000852':'中证1000','000300':'沪深300','399673':'创业板50','000001':'上证指数','000016':'上证50','000905':'中证500','399001':'深证成指','399006':'创业板指','000985':'中证全指','000688':'科创50'}
+ETF_NAMES={'512880':'证券ETF国泰','588170':'科创半导体ETF','588080':'科创50ETF易方达'}
+ETF_TRACK={'512880':'399975','588170':'000685','588080':'000688'}
+# Only verified-by-user mapping is used for valuation; other mappings require confirmation.
+ETF_TRACK={'588080':'000688'}
+def typed_names(names):
+    return {**names,**{'idx:'+c:n for c,n in INDEX_NAMES.items()},**{'etf:'+c:n for c,n in ETF_NAMES.items()}}
+
+def typed_candidates(raw,names):
+    import unicodedata
+    raw=unicodedata.normalize('NFKC',raw)
+    found,unknown=external_candidates(raw,names)
+    out=set(found); missing=set(unknown)
+    for c in codes(raw):
+        if c in INDEX_NAMES:
+            out.discard(c); missing.discard(c)
+            if INDEX_NAMES[c] in raw or c not in names: out.add('idx:'+c)
+            else: missing.add(c)
+        elif c in ETF_NAMES or re.fullmatch(r'(?:51|56|58|15|16)\d{4}',c):
+            out.discard(c); missing.discard(c); out.add('etf:'+c)
+    for c,n in INDEX_NAMES.items():
+        if n in raw: out.add('idx:'+c)
+    for c,n in ETF_NAMES.items():
+        if n in raw: out.add('etf:'+c)
+    return sorted(out),sorted(missing)
+
+@st.cache_data(ttl=900,show_spinner=False)
+def security_history(kind,code):
+    if kind=='etf':
+        raw=ak.fund_etf_hist_em(symbol=code,period='daily',start_date=START,end_date=pd.Timestamp.now().strftime('%Y%m%d'),adjust='')
+        p=clean(raw,{'日期':'date','收盘':'close'})
+    else:
+        symbol=('sz' if code.startswith('399') else 'sh')+code
+        p=direct_sina(symbol)
+    today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
+    return p.loc[p.date<today].set_index('date').sort_index()
+
+def index_valuation(code):
+    raw=index_data(code)
+    pe=clean(raw,{'日期':'date','滚动市盈率':'pe'})
+    p=security_history('idx',code).reset_index()
+    x=finish(combine(p,pe,bond()))
+    x.attrs.update(price_source='新浪指数',valuation_source='中证指数',adjust='指数点位')
+    return x
+
+def security_panel(key,years):
+    kind,code=key.split(':'); names=typed_names({}); title=names.get(key,key)
+    st.subheader(title+' · '+code)
+    favorite_button(key,'typed_favorite_'+key)
+    p=with_progress(lambda:security_history(kind,code))
+    if p.empty: st.warning('暂无有效行情'); return
+    st.metric('最新收盘价' if kind=='etf' else '最新指数点位',f'{p.close.iloc[-1]:.3f}')
+    st.caption('行情日期：'+date_label(p.index[-1]))
+    view=p.loc[p.index>=p.index.max()-pd.DateOffset(years=years)] if years else p
+    f=go.Figure(go.Scatter(x=view.index,y=view.close,name=title,line=dict(color='#E05260'))); time_axis(f); f.update_layout(height=360,template='plotly_white'); st.plotly_chart(f,use_container_width=True)
+    target=code if kind=='idx' else ETF_TRACK.get(code)
+    if target:
+        st.caption('指数估值：'+target+'（ETF展示跟踪指数估值，不是基金自身PE）' if kind=='etf' else '指数自身估值')
+        try:
+            x=with_progress(lambda:index_valuation(target)); show(x,INDEX_NAMES.get(target,target),years)
+        except Exception as e: st.warning('指数估值暂不可用：'+str(e)[:160])
+    else: st.info('尚未确认跟踪指数，暂只展示基金价格。')
+    st.caption('ETF及指数独立评分、回测尚待接入。')
+
+SCORE_RULES=[('公司基本面',30,[('收入增长',6),('利润增长',6),('ROE',6),('毛利率',4),('现金流',4),('盈利稳定性',4)]),('估值性价比',25,[('ERP',10),('PE',5),('PB',4),('PS',3),('同行估值',3)]),('行业发展',15,[('行业收入',4),('行业利润',4),('行业估值',3),('行业趋势',2),('行业ROE',2)]),('大盘环境',10,[('大盘ERP',4),('大盘趋势',3),('上涨广度',2),('国债变化',1)]),('技术趋势',10,[('均线',3),('MACD',2),('RSI',1),('量价',2),('相对强弱',2)]),('财务安全',10,[('负债率',3),('偿债',2),('商誉',2),('质押',1),('审计风险',2)])]
+def score_percentile(value,metric):
+    if not np.isfinite(value) or not 0<=value<=100: return None
+    if metric=='ERP': return next(s for t,s in [(90,10),(80,9),(70,8),(50,6),(30,4),(10,2),(0,0)] if value>=t)
+    return {'PE':[5,4,3,2,1,0],'PB':[4,3,2.5,1.5,.5,0],'PS':[3,2.5,2,1,.5,0]}[metric][next(i for i,t in enumerate([10,30,50,70,90,100]) if value<=t)]
+def score_panel(x,code):
+    st.markdown('#### 🎯 综合研究评分 · V1.0试行')
+    today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
+    scores={}; values={}
+    for metric,col in [('ERP','erp'),('PE','pe'),('PB','pb')]:
+        if col not in x: continue
+        v=x[col].where(np.isfinite(x[col])); v=v.where(v>0) if metric!='ERP' else v
+        v=v.dropna(); v=v.loc[v.index<today]
+        if len(v)<253 or (today-v.index[-1]).days>7: continue
+        r=rank(v,252).iloc[-1]
+        if pd.notna(r): scores[metric]=score_percentile(r,metric); values[metric]=f'历史分位 {r:.1f}% · {date_label(v.index[-1])}'
+    p=x.close.dropna(); p=p.loc[p.index<today]
+    if len(p)>=120 and (today-p.index[-1]).days<=7:
+        a,b,c=[p.tail(n).mean() for n in (20,60,120)]
+        scores['均线']=3 if p.iloc[-1]>a>b>c else 0 if p.iloc[-1]<a<b<c else 1.5
+        values['均线']='收盘及20/60/120日均线：多头3分，空头0分，其他1.5分'
+    rows=[]
+    for dim,maximum,items in SCORE_RULES:
+        for n,m in items: rows.append({'维度':dim,'指标':n,'满分':m,'得分':scores.get(n),'依据':values.get(n,'待接入或有效数据不足')})
+    coverage=sum(r['满分'] for r in rows if r['得分'] is not None); earned=sum(v for v in scores.values() if v is not None)
+    st.metric('已评项目得分',f'{earned:g} / {coverage}分'); st.progress(coverage/100,text=f'评分数据覆盖 {coverage}%'); st.info('当前仅为部分评分，不生成100分总评级或上涨概率。')
+    with st.expander('评分明细与标准'):
+        st.dataframe(pd.DataFrame(rows),hide_index=True)
+        st.caption('ERP分位≥90/80/70/50/30/10/0%分别得10/9/8/6/4/2/0分；PE、PB、PS分位≤10/30/50/70/90/100%分别得PE 5/4/3/2/1/0，PB 4/3/2.5/1.5/0.5/0，PS 3/2.5/2/1/0.5/0。估值至少252个此前样本，数据不超过7天。')
+        st.caption('未评项目不计零分；规则尚未回测。财务风险尚未接入，不代表没有风险。')
+
+
 def normalize_watch(value):
     if not isinstance(value,dict): return {}
-    return {str(c):str(g).strip()[:40] or '默认分组' for c,g in list(value.items())[:100] if re.fullmatch(r'\d{6}',str(c)) and isinstance(g,str)}
+    return {str(c):str(g).strip()[:40] or '默认分组' for c,g in list(value.items())[:100] if re.fullmatch(r'(?:idx:|etf:)?\d{6}',str(c)) and isinstance(g,str)}
 
 # Supabase Auth and RLS-protected REST API; no privileged key required.
 def cloud_config():
@@ -1122,7 +1220,7 @@ def init_watch():
     st.session_state.setdefault('watch_data',{})
 
 def favorites():
-    return list(st.session_state.get('watch_data',{}))
+    return [c for c in st.session_state.get('watch_data',{}) if ':' not in c]
 
 def change_favorites(add=(),remove=()):
     data=st.session_state.get('watch_data',{}).copy()
@@ -1133,7 +1231,7 @@ def change_favorites(add=(),remove=()):
     st.session_state.pop('watch_result',None)
 
 def favorite_button(code,key):
-    exists=code in favorites()
+    exists=code in st.session_state.get("watch_data",{})
     if st.button('★ 取消收藏' if exists else '☆ 收藏当前股票',key=key):
         change_favorites(remove=[code] if exists else [],add=[] if exists else [code])
         st.rerun()
@@ -1294,8 +1392,8 @@ def external_import_page():
                 names,_=stock_names()
                 if not names: raise ValueError('股票名称库暂不可用，请稍后重试')
                 progress.progress(90,text="匹配股票名称及代码、去重")
-                found,unknown=external_safe_candidates(raw,names) if method=='截图导入' else external_candidates(raw,names)
-                st.session_state['ext_result']=(source,method,raw,found,unknown,{c:names[c] for c in found})
+                found,unknown=typed_candidates(raw,names); names=typed_names(names)
+                st.session_state['ext_result']=(source,method,raw,found,unknown,{c:names.get(c,c) for c in found})
                 st.session_state.pop('ext_selected',None)
                 progress.progress(100,text=f'识别完成：匹配 {len(found)} 只，等待确认')
             except Exception as e: st.warning('导入识别失败：'+str(e))
@@ -1305,10 +1403,10 @@ def external_import_page():
             if method=='截图导入':
                 edited=st.text_area('识别原文（可修改后重新匹配）',value=raw,key='ext_ocr_'+hashlib.sha256(raw.encode()).hexdigest()[:12])
                 if st.button('重新匹配修改后的文字',key='ext_rematch'):
-                    all_names,_=stock_names(); found,unknown=external_safe_candidates(edited,all_names)
-                    st.session_state['ext_result']=(source,method,edited,found,unknown,{c:all_names[c] for c in found})
+                    all_names,_=stock_names(); found,unknown=typed_candidates(edited,all_names); all_names=typed_names(all_names)
+                    st.session_state['ext_result']=(source,method,edited,found,unknown,{c:all_names.get(c,c) for c in found})
                     st.session_state.pop('ext_selected',None); st.rerun()
-                st.caption('截图中指数及可能冲突的代码暂不自动导入；ETF暂不支持个股ERP。')
+                st.caption('指数与股票代码冲突时需确认名称；ETF及指数独立保存。')
             if unknown: st.warning('未匹配代码（未导入）：'+', '.join(unknown[:100]))
             if not found: st.info('未匹配股票，请检查原文或改用六位代码。'); return
             data=st.session_state['watch_data']
@@ -1327,6 +1425,13 @@ def external_import_page():
 def watch_page(years):
     if st.session_state.get("ext_notice"): st.success(st.session_state.pop("ext_notice"))
     external_import_page()
+    typed=[c for c in st.session_state.get('watch_data',{}) if ':' in c]
+    if typed:
+        st.markdown('#### ETF / 指数收藏')
+        names=typed_names({})
+        selected=st.selectbox('选择ETF或指数', ['']+typed,format_func=lambda c:names.get(c,c) if c else '请选择',key='typed_watch')
+        if selected:
+            security_panel(selected,years)
     pool=favorites()
     if 'cloud_auth' in st.session_state: st.caption(f'已收藏 {len(pool)} 只股票 · ☁️ 云端账号保存')
     else: st.caption(f'已收藏 {len(pool)} 只股票 · 游客临时收藏，登录后使用云端收藏')
@@ -1467,7 +1572,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.8.4')
+st.markdown('### 股债性价比 ✨ V7.0.0')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1730,9 +1835,9 @@ def screen_page(years):
     code=st.selectbox('选择股票查看走势',result['代码'].tolist(),format_func=lambda c:f'{names[c]} ({c})',key='screen_detail')
     favorite_button(code,'screen_favorite'); show(histories[code],names[code],years)
 
-NAV = {'股票选择':['个股','批量导入'], '研究与筛选':['估值对比','历史回测','全市场选股','估值预警'], '系统工具':['数据源状态','历史数据库']}
+NAV = {'股票选择':['个股','批量导入','ETF与指数'], '研究与筛选':['估值对比','历史回测','全市场选股','估值预警'], '系统工具':['数据源状态','历史数据库']}
 # Render the active parent once, enclosing its own child buttons.
-JELLY_FACES={'大盘':'🤗','股票选择':'😋','我的自选':'🥰','研究与筛选':'😙','系统工具':'🥳','个股':'🐱','批量导入':'🐰','估值对比':'🍓','历史回测':'🍑','全市场选股':'🍒','估值预警':'🍋','数据源状态':'🛡️','历史数据库':'📦'}
+JELLY_FACES={'ETF与指数':'🧩','大盘':'🤗','股票选择':'😋','我的自选':'🥰','研究与筛选':'😙','系统工具':'🥳','个股':'🐱','批量导入':'🐰','估值对比':'🍓','历史回测':'🍑','全市场选股':'🍒','估值预警':'🍋','数据源状态':'🛡️','历史数据库':'📦'}
 PRIMARY=['大盘','我的自选','股票选择','研究与筛选','系统工具']
 primary_key='nav_primary_v654'
 if st.session_state.get(primary_key) not in PRIMARY:
@@ -1795,6 +1900,12 @@ def main():
             market_dashboard(x)
             st.markdown('#### 上证指数与ERP历史走势')
             show(x,'上证指数',years)
+        elif mode=='ETF与指数':
+            kind=st.radio('品种',['ETF','指数'],horizontal=True)
+            catalog=ETF_NAMES if kind=='ETF' else INDEX_NAMES
+            choice=st.selectbox('常用品种',['']+list(catalog),format_func=lambda c:catalog.get(c,'手动输入代码'))
+            code=choice or st.text_input('六位证券代码',key='typed_query')
+            if re.fullmatch(r'\d{6}',code): security_panel(('etf:' if kind=='ETF' else 'idx:')+code,years)
         elif mode=='个股':
             query=st.text_input('🔍 搜索股票名称或代码',placeholder='例如：银行、茅台、6005',key='single_name_query').strip()
             code=''

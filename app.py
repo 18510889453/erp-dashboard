@@ -16,7 +16,7 @@ def index_data(code):
     return raw
 @st.cache_data(ttl=900,show_spinner=False)
 def market():
-    price=clean(ak.stock_zh_index_daily(symbol='sh000001'),{'date':'date','close':'close'})
+    price=clean(index_zh_daily_sina(symbol='sh000001'),{'date':'date','close':'close'})
     pe=clean(index_data('000985'),{'日期':'date','滚动市盈率':'pe'})
     return finish(combine(price,pe,bond()))
 def finish(x):

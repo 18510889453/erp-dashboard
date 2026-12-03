@@ -11,6 +11,60 @@ import re
 import numpy as np
 import pandas as pd
 
+def excel_bytes(frame, include_index=False, percent_points=(), ratios=()):
+    from io import BytesIO
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill, Alignment
+    from openpyxl.utils import get_column_letter
+    from openpyxl.formatting.rule import ColorScaleRule
+    import math
+    data=frame.copy()
+    if include_index:
+        data=data.reset_index()
+        if data.columns[0]=='index': data=data.rename(columns={'index':'日期'})
+    wb=Workbook(); ws=wb.active; ws.title='分析数据'
+    headers=[str(c) for c in data.columns]; ws.append(headers)
+    points=set(percent_points); ratios=set(ratios)
+    for row in data.itertuples(index=False,name=None):
+        values=[]
+        for h,v in zip(headers,row):
+            if pd.isna(v): v=None
+            elif isinstance(v,np.generic): v=v.item()
+            if isinstance(v,float) and not math.isfinite(v): v=None
+            if v is not None and h in ('代码','股票代码','证券代码','code'):
+                v=str(v).removesuffix('.0').zfill(6)
+            elif isinstance(v,(int,float)) and not isinstance(v,bool) and h in points: v=v/100
+            elif isinstance(v,pd.Timestamp): v=v.to_pydatetime().replace(tzinfo=None)
+            values.append(v)
+        ws.append(values)
+        for cell,h in zip(ws[ws.max_row],headers):
+            if isinstance(cell.value,str): cell.data_type='s'
+            if h in ('代码','股票代码','证券代码','code'): cell.number_format='@'
+            elif h in points or h in ratios: cell.number_format='0.00%'
+            elif h in ('ERP日变化','分位日变化','std'): cell.number_format='0.00" pp"'
+            elif isinstance(cell.value,float): cell.number_format='0.00'
+            elif isinstance(cell.value,__import__('datetime').datetime): cell.number_format='yyyy/mm/dd'
+    for cell in ws[1]:
+        cell.fill=PatternFill('solid',fgColor='17365D'); cell.font=Font(color='FFFFFF',bold=True); cell.alignment=Alignment(horizontal='center')
+    ws.freeze_panes='A2'; ws.auto_filter.ref=ws.dimensions
+    for i,h in enumerate(headers,1):
+        letter=get_column_letter(i)
+        ws.column_dimensions[letter].width=min(42,max(14,len(h)*2+4,max((len(str(c.value or ''))+2 for c in ws[letter][:101]),default=0)))
+        if h in ('历史分位','rank','历史分位 (%)') and ws.max_row>1:
+            ws.conditional_formatting.add(f'{letter}2:{letter}{ws.max_row}',ColorScaleRule(start_type='num',start_value=0,start_color='B9D5F2',mid_type='num',mid_value=.5,mid_color='FFFFFF',end_type='num',end_value=1,end_color='F4B8B8'))
+    out=BytesIO(); wb.save(out); return out.getvalue()
+
+
+def export_buttons(frame, filename, include_index=False, percent_points=None, ratios=()):
+    if percent_points is None: percent_points=('ERP','历史分位','erp','rank','bond','mean','ERP (%)','历史分位 (%)')
+    a,b=st.columns(2)
+    a.download_button('下载 CSV',frame.to_csv(index=include_index).encode('utf-8-sig'),filename+'.csv',mime='text/csv',key='csv_'+filename)
+    try:
+        payload=excel_bytes(frame,include_index,percent_points,ratios)
+        b.download_button('下载 Excel',payload,filename+'.xlsx',mime='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',key='xlsx_'+filename)
+    except ImportError: b.caption('Excel 导出需要 openpyxl，请检查 requirements.txt。')
+    except Exception as e: b.caption('Excel 导出失败：'+str(e))
+
 def codes(text):
     return list(dict.fromkeys(re.findall(r'(?<!\d)\d{6}(?!\d)', text)))
 
@@ -347,7 +401,7 @@ def database_page():
             st.dataframe(table,hide_index=True)
             key=st.selectbox('导出历史快照',table['数据项目'].tolist())
             record=db_read(key)
-            if record: st.download_button('下载历史 CSV',record[0].to_csv().encode('utf-8-sig'),key.replace(':','_')+'.csv')
+            if record: export_buttons(record[0],'history_'+key.replace(':','_'),True)
         else: st.info('首次查询大盘或个股后自动保存。')
     except Exception as e: st.warning('数据库不可用：'+str(e))
 
@@ -561,7 +615,7 @@ def summary(x):
 def show(x,title,years):
     summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')+'｜估值来源：'+x.attrs.get('valuation_source','未知')+'｜国债来源：'+x.attrs.get('bond_source','未知')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
     with st.expander('导出数据'):
-        st.download_button('下载 CSV',x.to_csv().encode('utf-8-sig'),'data.csv')
+        export_buttons(x,'data',True)
 def market_dashboard(x):
     valid=x.dropna(subset=['erp'])
     a=valid.iloc[-1]
@@ -931,6 +985,7 @@ def watch_page(years):
     st.caption('日变化单位：百分点；与上一有效ERP日期比较。')
     st.caption(f'本次查询日期：{saved[1]}｜成功 {len(histories)}/{len(pool)}')
     event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='watch_table_'+order+'_'+group+'_'+','.join(pool))
+    with st.expander('导出自选数据'): export_buttons(table,'watchlist')
     fallback=st.selectbox('选择自选股票',table['代码'].tolist(),format_func=lambda c:f'{names.get(c,c)} {c}',key='watch_detail')
     selected=event.selection.rows
     code=table.iloc[selected[0]]['代码'] if selected and selected[0]<len(table) else fallback
@@ -1022,14 +1077,14 @@ def compare_page(years):
     st.plotly_chart(f,use_container_width=True,key=f'compare_chart_{metric}_{start}_{chart_end}',config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage']})
     export=pd.concat([s.rename(labels[c]) for c,s in series.items()],axis=1)
     export.index=export.index.map(date_label)
-    st.download_button('导出对比走势 CSV',export.to_csv().encode('utf-8-sig'),'comparison.csv')
+    export_buttons(export,'comparison',True,percent_points=list(export.columns))
     if st.button('收藏全部成功股票',key='compare_save'):
         change_favorites(add=list(histories)); st.rerun()
 
 
 account_panel()
 init_watch()
-st.markdown('### 股债性价比 V6.6.0')
+st.markdown('### 股债性价比 V6.6.1')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -1179,7 +1234,7 @@ def research_page(years):
         st.caption('各分位区间独立抽样，跨区间持有期可能重叠；不是组合净值回测。')
         detail=pd.concat(results.values(),ignore_index=True)
         for c in ['信号日期','入场日期','退出日期']: detail[c]=detail[c].map(date_label)
-        st.download_button('导出完整信号明细 CSV',detail.to_csv(index=False).encode('utf-8-sig'),'event_backtest.csv')
+        export_buttons(detail,'event_backtest',ratios=('收益率','持有期最大回撤'))
     with st.expander('原版大盘动态仓位回测'):
         if target=='大盘':
             old=band_backtest(x,cost)
@@ -1187,7 +1242,7 @@ def research_page(years):
             if len(old)>=30:
                 st.dataframe(pd.DataFrame({'策略':metrics(old.strategy),'指数持有':metrics(old.benchmark)}).style.format('{:.2%}'))
                 st.line_chart((1+old[['strategy','benchmark']]).cumprod().rename(columns={'strategy':'策略','benchmark':'指数持有'}))
-                st.download_button('导出原版回测',old.to_csv().encode('utf-8-sig'),'backtest.csv')
+                export_buttons(old,'backtest',True,percent_points=(),ratios=('strategy','benchmark','position','turnover'))
         else: st.caption('原版动态仓位回测仅适用于大盘。')
 
 @st.cache_data(ttl=900,show_spinner=False)
@@ -1283,7 +1338,7 @@ def screen_page(years):
     if result.empty: st.info('本批候选没有满足正式条件的股票。'); return
     order=st.selectbox('排序',['历史分位','ERP'],key='screen_order'); result=result.sort_values(order,ascending=False)
     st.dataframe(result[['名称','ERP','历史分位','代码','日期']],hide_index=True,column_config={k:st.column_config.NumberColumn(format='%.2f%%') for k in ['ERP','历史分位']})
-    st.download_button('导出筛选结果',result.to_csv(index=False).encode('utf-8-sig'),'screen.csv')
+    export_buttons(result,'screen')
     if st.button('收藏全部筛选结果',key='screen_all'): change_favorites(add=result['代码'].tolist()); st.rerun()
     names=dict(zip(result['代码'],result['名称']))
     code=st.selectbox('选择股票查看走势',result['代码'].tolist(),format_func=lambda c:f'{names[c]} ({c})',key='screen_detail')
@@ -1387,7 +1442,7 @@ def main():
                 for col in ['ERP','历史分位']:
                     if col in display: display[col]=display[col].map(lambda v:f'{v:.2f}%' if pd.notna(v) else '—')
                 event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='batch_table_'+order+'_'+','.join(pool))
-                st.download_button('导出结果',table.to_csv(index=False).encode('utf-8-sig'),'pool.csv')
+                export_buttons(table,'pool')
                 if histories:
                     if st.button('★ 收藏全部查询成功的股票',key='batch_favorite_all'):
                         change_favorites(add=list(histories)); st.rerun()

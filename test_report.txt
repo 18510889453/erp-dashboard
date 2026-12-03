@@ -1,8 +1,9 @@
 test_codes (test_engine.Test.test_codes) ... ok
 test_delay (test_engine.Test.test_delay) ... ok
 test_math (test_engine.Test.test_math) ... ok
+test_short_history (test_engine.Test.test_short_history) ... ok
 
 ----------------------------------------------------------------------
-Ran 3 tests in 0.027s
+Ran 4 tests in 0.094s
 
 OK

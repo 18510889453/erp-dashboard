@@ -45,3 +45,15 @@ def bands(x, minimum=252):
 def band_backtest(x,cost=.001):
     x=x.copy(); x['rank']=pd.cut(x.z,[-np.inf,-2,-1,1,2,np.inf],labels=[5,20,50,80,95],right=False).astype(float)
     return backtest(x,cost)
+
+
+def stock_bands(x):
+    x=bands(x,120)
+    r=x.erp.rolling('3652D',min_periods=1,closed='left')
+    x['prior_count']=r.count().fillna(0).astype(int)
+    x['rank']=np.nan
+    for i,(d,v) in enumerate(x.erp.items()):
+        if pd.notna(v) and x.prior_count.iloc[i]>=120:
+            h=x.erp.loc[(x.index>=d-pd.Timedelta(days=3652))&(x.index<d)].dropna()
+            x.loc[d,'rank']=100*(h<=v).mean()
+    return x

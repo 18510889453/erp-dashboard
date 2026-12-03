@@ -4,7 +4,7 @@ import streamlit as st
 import akshare as ak
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-from engine import clean,combine,codes,bands,band_backtest,metrics
+from engine import clean,combine,codes,bands,band_backtest,metrics,stock_bands
 st.set_page_config(page_title='股债性价比',layout='wide')
 START='20130101'
 @st.cache_data(ttl=900,show_spinner=False)
@@ -20,11 +20,11 @@ def market():
     price=clean(ak.index_zh_daily_sina(symbol='sh000001'),{'date':'date','close':'close'})
     pe=clean(index_data('000985'),{'日期':'date','滚动市盈率':'pe'})
     return finish(combine(price,pe,bond()))
-def finish(x):
+def finish(x,individual=False):
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
     x=x.loc[(x.index<today)&(x.index>=pd.Timestamp('2013-01-01'))]
     if not x.erp.notna().any(): raise ValueError('无有效同日估值数据')
-    x=bands(x)
+    x=stock_bands(x) if individual else bands(x)
     x.attrs['fetched_at']=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y-%m-%d %H:%M:%S')
     return x
 def call_api(names, **kwargs):
@@ -39,27 +39,40 @@ def call_api(names, **kwargs):
                     else: raise
     raise RuntimeError('当前 AKShare 版本缺少接口：'+str(names))
 
-def stock_price(code):
+def stock_price(code,adjust=""):
     symbol=('sh' if code.startswith('6') else 'sz' if code.startswith(('0','3')) else 'bj')+code
     end=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')
     errors=[]
     for source,names,kwargs,mapping in [
-        ('东方财富',['stock_zh_a_hist_em','stock_zh_a_hist'],dict(symbol=code,period='daily',start_date=START,end_date=end,adjust='qfq'),{'日期':'date','收盘':'close'}),
-        ('新浪',['stock_zh_a_daily_sina','stock_zh_a_daily'],dict(symbol=symbol,start_date=START,end_date=end,adjust='qfq'),{'date':'date','close':'close'}),
-        ('腾讯',['stock_zh_a_hist_tx'],dict(symbol=symbol,start_date=START,end_date=end,adjust='qfq'),{'date':'date','close':'close'})]:
+        ('东方财富',['stock_zh_a_hist_em','stock_zh_a_hist'],dict(symbol=code,period='daily',start_date=START,end_date=end,adjust=adjust),{'日期':'date','收盘':'close'}),
+        ('新浪',['stock_zh_a_daily_sina','stock_zh_a_daily'],dict(symbol=symbol,start_date=START,end_date=end,adjust=adjust),{'date':'date','close':'close'}),
+        ('腾讯',['stock_zh_a_hist_tx'],dict(symbol=symbol,start_date=START,end_date=end,adjust=adjust),{'date':'date','close':'close'})]:
         try:
             p=clean(call_api(names,**kwargs),mapping).dropna(subset=['close'])
+            if adjust=='': p=p[p.close>0]
             if p.empty: raise ValueError('无行情')
             return p,source
         except Exception as e: errors.append(source+': '+str(e)[:120])
     raise RuntimeError('行情接口均失败：'+'；'.join(errors))
 
 @st.cache_data(ttl=900,show_spinner=False)
-def stock(code):
-    p,source=stock_price(code)
+def stock(code,adjust=""):
+    p,source=stock_price(code,adjust)
     try:
-        pe=clean(call_api(['stock_zh_valuation_baidu'],symbol=code,indicator='市盈率(TTM)',period='全部'),{'date':'date','value':'pe'})
-        x=finish(combine(p,pe,bond()))
+        candidates=[]
+        errors=[]
+        for label,fetch,mapping in [
+            ('百度股市通',lambda: call_api(['stock_zh_valuation_baidu'],symbol=code,indicator='市盈率(TTM)',period='全部'),{'date':'date','value':'pe'}),
+            ('东方财富估值',lambda: call_api(['stock_value_em'],symbol=code),{'数据日期':'date','PE(TTM)':'pe'})]:
+            try:
+                pe=clean(fetch(),mapping)
+                trial=finish(combine(p,pe,bond()),individual=True)
+                candidates.append((trial,label))
+            except Exception as e: errors.append(label+': '+str(e)[:100])
+        if not candidates: raise ValueError('；'.join(errors))
+        x,label=max(candidates,key=lambda t:(t[0].erp.last_valid_index(),t[0].erp.count()))
+        x.attrs['valuation_source']=label
+        x.attrs['adjust']=adjust or '不复权'
     except Exception as e:
         raise RuntimeError('股价已获取（'+source+'），但估值或国债数据失败：'+str(e)) from e
     x.attrs['price_source']=source
@@ -69,7 +82,7 @@ def chart(x,title):
     f=make_subplots(rows=2,cols=1,shared_xaxes=True,row_heights=[.59,.41],vertical_spacing=.06)
     red='#a33d50'; blue='#739acb'
     f.add_trace(go.Scatter(x=x.index,y=x.close,name=title,line=dict(color=red,width=1.5)),row=1,col=1)
-    zone=x.z.map(lambda v: 1 if v>=1 else -1 if v<=-1 else 0)
+    zone=x.z.where(x.get('prior_count',252)>=252).map(lambda v: 1 if v>=1 else -1 if v<=-1 else 0)
     groups=zone.ne(zone.shift()).cumsum()
     for _,g in zone.groupby(groups):
         if g.iloc[0]:
@@ -83,21 +96,24 @@ def chart(x,title):
         f.add_trace(go.Scatter(x=x.index,y=x['mean'],line=dict(width=0),showlegend=False,hoverinfo='skip'),row=2,col=1)
         f.add_trace(go.Scatter(x=x.index,y=x.erp.where((x.erp-x['mean'])*k>=0,x['mean']).where(x.erp.notna()),fill='tonexty',fillcolor='rgba(163,61,80,.20)' if k==1 else 'rgba(115,154,203,.25)',line=dict(width=0),showlegend=False,hoverinfo='skip'),row=2,col=1)
     f.update_yaxes(title_text='价格 / 点位',row=1,col=1); f.update_yaxes(title_text='ERP（百分点）',row=2,col=1)
-    f.update_layout(template='plotly_white',height=650,hovermode='x unified',legend=dict(orientation='h',y=-.12),margin=dict(l=10,r=10,t=10,b=40))
+    f.update_layout(template='plotly_white',height=540,hovermode='x unified',legend=dict(orientation='h',y=-.12),margin=dict(l=10,r=10,t=10,b=40))
     st.plotly_chart(f,use_container_width=True)
 def summary(x):
     a=x.dropna(subset=['erp']).iloc[-1]; c=st.columns(3)
     c[0].metric('共同数据日价格',f'{a.close:,.2f}'); c[1].metric('ERP',f'{a.erp:.2f}%'); c[2].metric('历史分位',f'{a["rank"]:.1f}%' if pd.notna(a['rank']) else '样本不足')
     st.caption(f'共同数据日：{a.name.date()}｜有效样本 {x.erp.count()}｜不含当日数据')
+    if 'prior_count' in x:
+        st.caption(f'此前有效样本：{int(a.prior_count)} / 252；估值覆盖：{x.erp.first_valid_index().date()} 至 {a.name.date()}；估值来源：{x.attrs.get("valuation_source","未知")}；价格口径：{x.attrs.get("adjust","未知")}')
     age=(pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-a.name).days
     if age>7: st.warning('数据可能过期，暂停信号')
-    elif pd.isna(a.z): st.info('历史样本不足，暂无信号')
+    elif pd.isna(a.z): st.info('历史样本不足或波动为零，暂无信号')
+    elif a.get('prior_count',252)<252: st.warning('短历史参考：不足252个此前样本，不提供正式机会或风险信号')
     else: st.info('机会观察区' if a.z>=1 else '风险观察区' if a.z<=-1 else '正常估值区')
 def show(x,title,years):
     summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
     with st.expander('导出数据'):
         st.download_button('下载 CSV',x.to_csv().encode('utf-8-sig'),'data.csv')
-st.markdown('### 股债性价比 V4')
+st.markdown('### 股债性价比 V5')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
 mode=st.radio('功能',['大盘','个股','批量导入','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
@@ -110,7 +126,8 @@ def main():
             show(market(),'上证指数',years)
         elif mode=='个股':
             code=st.text_input('输入六位股票代码',max_chars=6)
-            if code and codes(code)==[code]: show(stock(code),code,years)
+            adjust=st.selectbox('价格口径',['','qfq','hfq'],format_func=lambda v:{'':'不复权','qfq':'前复权','hfq':'后复权'}[v])
+            if code and codes(code)==[code]: show(stock(code,adjust),code,years)
             elif code: st.warning('请输入六位数字')
         elif mode=='批量导入':
             text=st.text_area('粘贴股票代码（每批最多20只）'); file=st.file_uploader('或上传 CSV、TXT、XLSX',type=['csv','txt','xlsx'])
@@ -134,4 +151,4 @@ def main():
             st.download_button('导出回测',r.to_csv().encode('utf-8-sig'),'backtest.csv')
     except Exception as e: st.error('数据获取或计算失败，没有使用模拟行情。'); st.code(str(e))
 main()
-st.caption('来源：AKShare 转接中证指数、新浪、东方财富、百度股市通及国债收益率。页面开启时每15分钟尝试刷新。滚动参考线仅使用此前10年数据，至少252个有效样本。')
+st.caption('来源：AKShare 转接中证指数、新浪、东方财富、百度股市通及国债收益率。页面开启时每15分钟尝试刷新。滚动参考线仅使用此前10年数据，大盘至少252个有效样本；个股120至251个此前样本仅供参考，252个起才显示正式观察区。')

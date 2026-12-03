@@ -690,8 +690,49 @@ def insight_panel(x,title):
         st.caption('不足10个样本不展示统计值；历史胜率不是未来上涨概率。历史估值可能含事后修订，尚未做样本外验证。未复权价格可能受除权除息影响。')
     st.caption('规则生成的研究参考，不是个性化投资建议。')
 
+def multi_period_stats(x):
+    """As-of latest valid ERP; exclude that day, use available finite observations."""
+    v=x.erp.replace([np.inf,-np.inf],np.nan).dropna().sort_index()
+    if v.empty: return []
+    day=v.index[-1]; current=float(v.iloc[-1]); prior=v.loc[v.index<day]
+    rows=[]
+    for years in (None,10,5,3):
+        start=day-pd.DateOffset(years=years) if years else None
+        h=prior.loc[prior.index>=start] if years else prior
+        n=len(h); full=not years or (n>0 and prior.index.min()<=start+pd.Timedelta(days=7))
+        mean=float(h.mean()) if n>=252 else np.nan
+        sd=float(h.std(ddof=1)) if n>=252 else np.nan
+        z=(current-mean)/sd if np.isfinite(sd) and sd>0 else np.nan
+        rows.append(dict(period=f'近{years}年' if years else '全部可用历史',n=n,start=h.index.min() if n else None,end=h.index.max() if n else None,mean=mean,sd=sd,delta=current-mean,rank=float((h<=current).mean()*100) if n>=252 else np.nan,z=z,full=full))
+    return rows
+
+def multi_period_panel(x):
+    st.markdown('#### 📏 多周期历史均值')
+    rows=multi_period_stats(x)
+    if not rows: return
+    def fmt(v,suffix='',signed=False):
+        return (f'{v:+.2f}' if signed else f'{v:.2f}')+suffix if np.isfinite(v) else '—'
+    st.caption('以最新有效ERP日期为基准，不含当日；独立于上方图表显示范围。')
+    st.dataframe(pd.DataFrame([{'周期':r['period'],'均值':fmt(r['mean'],'%'),'标准差':fmt(r['sd'],'个百分点'),'偏离均值':fmt(r['delta'],'个百分点',True),'历史分位':fmt(r['rank'],'%'),'标准差偏离':fmt(r['z'],'σ',True),'样本数':r['n'],'覆盖':('可用历史' if r['period']=='全部可用历史' else '起点已覆盖' if r['full'] else '不足整段'),'起始日':date_label(r['start']) if r['n'] else '—','截止日':date_label(r['end']) if r['n'] else '—'} for r in rows]),hide_index=True,use_container_width=True)
+    with st.expander('📊 各周期均值与标准差参考线'):
+        for r in rows:
+            if not np.isfinite(r['sd']): continue
+            st.write('**'+r['period']+'**：'+' ｜ '.join(f'{k} {r["mean"]+i*r["sd"]:.2f}%' for i,k in [(-2,'−2σ'),(-1,'−1σ'),(0,'均值'),(1,'+1σ'),(2,'+2σ')]))
+    day=x.erp.replace([np.inf,-np.inf],np.nan).last_valid_index()
+    age=(pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()-day).days
+    blocked=quality_status(x) in ('待复核','旧数据未自检','历史快照') or age>7 or any('历史快照' in x.attrs.get(k,'') for k in ('storage_status','bond_storage_status'))
+    eligible=[r for r in rows if r['full'] and np.isfinite(r['z'])]
+    if blocked: st.warning('数据质量或时效待确认，仅展示历史统计，暂停估值解读。')
+    elif len(eligible)<2: st.info('完整且有效的周期不足，暂不作多周期判断。')
+    else:
+        above=sum(r['delta']>0 for r in eligible); below=sum(r['delta']<0 for r in eligible)
+        st.write(f'🔍 **多周期解读：** {len(eligible)} 个可比较周期中，当前ERP高于 {above} 个均值、低于 {below} 个均值。'+('各周期均显示相对历史平均水平更高的估值吸引力。' if above==len(eligible) else '各周期均显示相对历史平均水平较低的估值吸引力。' if below==len(eligible) else '各周期估值中枢存在差异，需结合盈利和利率变化观察。'))
+    st.caption('至少252个此前有效样本才计算；标准差为样本标准差。覆盖仅检查历史起点，不保证交易日完整。周期重叠，不是独立信号；均值不保证回归。原走势图及回测仍采用原10年滚动口径。')
+
 def show(x,title,years):
     summary(x); st.caption('本次数据获取时间（北京时间）：'+x.attrs.get('fetched_at','未知')); st.caption('行情来源：'+x.attrs.get('price_source','新浪 / 中证指数')+'｜估值来源：'+x.attrs.get('valuation_source','未知')+'｜国债来源：'+x.attrs.get('bond_source','未知')); chart(x.loc[x.index>=x.index.max()-pd.DateOffset(years=years)] if years else x,title)
+    try: multi_period_panel(x)
+    except Exception: st.warning('多周期统计暂不可用，原始图表仍可查看。')
     try: insight_panel(x,title)
     except Exception: st.warning('智能分析暂不可用，原始行情与图表仍可查看。')
     with st.expander('导出数据'):
@@ -1168,7 +1209,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V6.7.0')
+st.markdown('### 股债性价比 ✨ V6.7.1')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)

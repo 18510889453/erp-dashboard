@@ -550,31 +550,6 @@ def with_progress(fetch):
         bar.empty()
         raise
 
-import json
-from pathlib import Path
-import streamlit.components.v1 as components
-
-# Self-contained browser component: no extra GitHub folder required.
-import tempfile
-WATCH_HTML = r"""<!doctype html><html><body><script>
-const key='erp-watch-v58', cookieKey='erp_watch_v642';
-function send(type, extra={}){parent.postMessage({isStreamlitMessage:true,type,...extra},'*');}
-function stores(){let out=[];try{out.push(parent.localStorage)}catch(e){}try{out.push(window.localStorage)}catch(e){}return out;}
-function read(){for(const s of stores()){try{const v=s.getItem(key);if(v!==null)return JSON.parse(v)}catch(e){}}try{const c=document.cookie.split('; ').find(x=>x.startsWith(cookieKey+'='));if(c)return JSON.parse(decodeURIComponent(c.slice(cookieKey.length+1)))}catch(e){}return null;}
-function write(data){const raw=JSON.stringify(data);let ok=false;for(const s of stores()){try{s.setItem(key,raw);ok=s.getItem(key)===raw||ok}catch(e){}}if(!ok){try{const v=encodeURIComponent(raw);if(v.length<3700){document.cookie=cookieKey+'='+v+'; Max-Age=31536000; Path=/; SameSite=Lax; Secure';ok=document.cookie.split('; ').includes(cookieKey+'='+v)}}catch(e){}}return ok;}
-let last=null;
-window.addEventListener('message',e=>{if(e.source!==parent||e.data.type!=='streamlit:render')return;const a=e.data.args;let data=read(),ok=false;try{if(a.pending!=null){data=a.pending;ok=write(data)}else{ok=write(data===null?{}:data)}}catch(e){}const value={ok,data,ack:a.pending!=null?a.revision:null};const sig=JSON.stringify(value);if(sig!==last){last=sig;send('streamlit:setComponentValue',{value,dataType:'json'})}send('streamlit:setFrameHeight',{height:0});});
-send('streamlit:componentReady',{apiVersion:1});send('streamlit:setFrameHeight',{height:0});
-</script></body></html>"""
-storage_component=None
-try:
-    storage_path=Path(tempfile.gettempdir())/'erp_watch_v642'
-    storage_path.mkdir(parents=True,exist_ok=True)
-    (storage_path/'index.html').write_text(WATCH_HTML,encoding='utf-8')
-    storage_component=components.declare_component('erp_watch_v642',path=str(storage_path))
-except Exception:
-    storage_component=None
-
 def normalize_watch(value):
     if not isinstance(value,dict): return {}
     return {str(c):str(g).strip()[:40] or '默认分组' for c,g in list(value.items())[:100] if re.fullmatch(r'\d{6}',str(c)) and isinstance(g,str)}
@@ -618,7 +593,7 @@ def cloud_save(data):
 def account_panel():
     ss=st.session_state
     if not cloud_config():
-        st.warning('云端连接未配置或格式不正确，暂用本机收藏。')
+        st.warning('云端连接未配置或格式不正确，游客收藏仅在当前会话有效。')
         return
     if 'cloud_auth' in ss:
         if 'cloud_loaded' not in ss:
@@ -669,35 +644,10 @@ def save_watch(data):
         st.session_state['watch_data']=data
         return
     st.session_state['watch_data']=data
-    st.session_state['watch_pending']=data.copy()
-    st.session_state['watch_revision']=st.session_state.get('watch_revision',0)+1
-    st.query_params['watch']=','.join(data)
+    st.toast('游客收藏仅在当前会话有效')
 
 def init_watch():
-    ss=st.session_state
-    if 'cloud_auth' in ss: return
-    pending=ss.get('watch_pending')
-    revision=ss.get('watch_revision',0)
-    reply=None
-    if storage_component is not None:
-        try: reply=storage_component(pending=pending,revision=revision,key='watch_storage_v642',default=None)
-        except Exception: reply={'ok':False}
-    else: reply={'ok':False}
-    if 'watch_data' not in ss:
-        if reply is None:
-            st.caption('正在自动恢复自选股…')
-            if not st.button('暂时跳过恢复',key='watch_skip_restore'): st.stop()
-        stored=normalize_watch(reply.get('data')) if isinstance(reply,dict) else {}
-        for c in codes(st.query_params.get('watch','')):
-            if len(stored)<100: stored.setdefault(c,'默认分组')
-        ss['watch_data']=stored
-        if stored: save_watch(stored); st.rerun()
-    if isinstance(reply,dict):
-        ss['watch_storage_ok']=bool(reply.get('ok'))
-        if pending is not None and reply.get('ack')==revision:
-            if reply.get('ok'): ss.pop('watch_pending',None)
-    if pending is None and ss.get('watch_storage_ok') and ss.get('watch_data') and not st.query_params.get('watch'):
-        st.query_params['watch']=','.join(ss['watch_data'])
+    st.session_state.setdefault('watch_data',{})
 
 def favorites():
     return list(st.session_state.get('watch_data',{}))
@@ -785,20 +735,8 @@ def alert_page(years):
 def watch_page(years):
     pool=favorites()
     if 'cloud_auth' in st.session_state: st.caption(f'已收藏 {len(pool)} 只股票 · 云端账号保存')
-    else: st.caption(f'已收藏 {len(pool)} 只股票 · '+('本机自动保存已启用' if st.session_state.get('watch_storage_ok') else '本次会话及当前网址已保存；本机存储尚未确认'))
-    if 'cloud_auth' not in st.session_state and not st.session_state.get('watch_storage_ok'):
-        st.caption('若浏览器禁止存储，重新打开普通首页可能无法恢复收藏。可在下方备份。')
+    else: st.caption(f'已收藏 {len(pool)} 只股票 · 游客临时收藏，登录后使用云端收藏')
     data=st.session_state['watch_data']
-    with st.expander('收藏管理与备份'):
-        st.download_button('导出收藏备份',json.dumps(data,ensure_ascii=False,indent=2),'watchlist.json',mime='application/json')
-        backup=st.file_uploader('恢复收藏备份',type=['json'],key='watch_backup')
-        if backup and st.button('合并备份'):
-            try:
-                incoming=normalize_watch(json.loads(backup.getvalue()))
-                merged={**data,**incoming}
-                if len(merged)>100: st.warning('超过100只，请减少收藏。')
-                else: save_watch(merged); st.session_state.pop('watch_result',None); st.rerun()
-            except Exception: st.error('备份格式无效')
     if not pool:
         st.info('暂无自选股，请从个股或批量查询添加。'); return
     saved=monitor_data(pool)
@@ -919,7 +857,7 @@ def compare_page(years):
 
 account_panel()
 init_watch()
-st.markdown('### 股债性价比 V6.5.1')
+st.markdown('### 股债性价比 V6.5.2')
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)

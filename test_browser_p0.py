@@ -103,7 +103,8 @@ def test_browser_stock_market_and_parallel_session(browser_app):
         expect(heading(second, "当前结果：600036")).to_be_visible()
         assert first.get_by_role("button", name="Download as CSV").count() == 0
         query(second, "999999")
-        expect(second.get_by_text("查询失败：该测试证券无可用数据")).to_be_visible()
+        expect(second.get_by_text("查询失败：请核对证券代码。", exact=False)).to_be_visible()
+        expect(second.get_by_text("该测试证券无可用数据", exact=False)).to_have_count(0)
         expect(heading(second, "当前结果：600036")).to_have_count(0)
         expect(heading(first, "当前结果：上证指数")).to_be_visible()
         browser.close()

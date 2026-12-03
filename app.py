@@ -1,6 +1,7 @@
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import time
 import hashlib
+import logging
 import uuid
 from threading import Lock
 import pandas as pd
@@ -2222,13 +2223,21 @@ def query_result(identity, adjust, deep, fetch):
             current = st.session_state.get('active_query_v715')
             if request_matches(current, active) and current['status'] == 'loading':
                 st.session_state['active_query_v715'] = dict(
-                    active, status='error', frame=None, error=str(exc)[:250]
+                    active, status='error', frame=None
+                )
+                logging.getLogger(__name__).warning(
+                    'Query failed: identity=%s request=%s error=%s',
+                    identity, active['id'], exc,
                 )
         # Discard progress and any partially rendered page before showing the terminal state.
         clear_result_on_next_render()
         st.rerun()
     if active['status'] == 'error':
-        st.error('查询失败：' + active.get('error', '未知错误'))
+        if identity.startswith('stock:'):
+            message = '请核对证券代码。代码正确时，可稍后重试。'
+        else:
+            message = '暂时无法取得大盘数据，请稍后重试。'
+        st.error(f'查询失败：{message} 请求编号：{active["id"]}')
         if st.button('重试当前查询', key='retry_v715'):
             start_request(identity, adjust, deep)
         return None

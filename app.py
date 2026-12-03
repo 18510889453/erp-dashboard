@@ -506,8 +506,92 @@ def compare_page(years):
 
 
 init_watch()
-st.markdown('### 股债性价比 V6.0.1')
+st.markdown('### 股债性价比 V6.1')
 st.caption('红色：机会观察区　蓝色：风险观察区｜日频数据，不是买卖指令')
+def event_samples(x, mask, horizon, cost=0., independent=True):
+    """Signal at t close, enter t+1 close, exit t+1+horizon close."""
+    rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
+    for i in np.flatnonzero(mask.fillna(False).to_numpy(dtype=bool)):
+        entry=i+1; end=entry+horizon
+        if end>=len(x) or (independent and entry<=last_exit): continue
+        path=close[entry:end+1]
+        if not np.isfinite(path).all() or (path<=0).any(): continue
+        nav=path/path[0]; net=nav[-1]*(1-cost)/(1+cost)-1
+        dd=(nav/np.maximum.accumulate(nav)-1).min()
+        rows.append({'信号日期':x.index[i],'入场日期':x.index[entry],'退出日期':x.index[end],'持有交易日':horizon,'ERP':x.erp.iloc[i],'历史分位':x['bt_rank'].iloc[i],'收益率':net,'持有期最大回撤':dd})
+        last_exit=end
+    return pd.DataFrame(rows,columns=['信号日期','入场日期','退出日期','持有交易日','ERP','历史分位','收益率','持有期最大回撤'])
+
+def event_stats(r):
+    a=r['收益率']; d=r['持有期最大回撤']
+    return {'样本数':len(r),'平均收益率':a.mean(),'中位收益率':a.median(),'胜率':(a>0).mean() if len(a) else np.nan,'最差持有期回撤':d.min()}
+
+def research_page(years):
+    st.subheader('ERP历史回测')
+    target=st.radio('回测对象',['大盘','个股'],horizontal=True,key='bt_target')
+    code=st.text_input('股票代码',max_chars=6,key='bt_code') if target=='个股' else ''
+    if target=='个股' and not re.fullmatch(r'\d{6}',code): return
+    condition=st.selectbox('信号条件',['历史分位达到上限','历史分位低于下限','ERP ≥ 均值+1σ','ERP ≥ 均值+2σ','ERP ≤ 均值-1σ','ERP ≤ 均值-2σ'])
+    threshold=st.slider('历史分位阈值（%）',0,100,90 if condition=='历史分位达到上限' else 20,key='bt_threshold_'+condition) if condition.startswith('历史') else None
+    cost=st.number_input('单边交易成本（%）',0.,2.,.1,key='bt_cost')/100
+    independent=st.checkbox('排除持有期重叠信号（各周期独立）',value=True)
+    key=(target,code)
+    if st.button('开始回测',key='bt_run'):
+        x=with_progress(market if target=='大盘' else lambda:stock(code,'qfq'))
+        st.session_state['bt_data']=(key,x)
+    saved=st.session_state.get('bt_data')
+    if not saved or saved[0]!=key: return
+    x=saved[1].copy().sort_index(); x=x[~x.index.duplicated(keep='last')]
+    roll=x.erp.rolling('3652D',closed='both',min_periods=253)
+    x['bt_rank']=roll.apply(lambda a:100*(np.sum(a[np.isfinite(a)]<=a[-1])-1)/(np.isfinite(a).sum()-1) if np.isfinite(a[-1]) else np.nan,raw=True)
+    x=bands(x,252)
+    valid=x.bt_rank.notna() & x.erp.notna()
+    if years: valid &= x.index>=x.index.max()-pd.DateOffset(years=years)
+    if condition=='历史分位达到上限': mask=x.bt_rank>=threshold
+    elif condition=='历史分位低于下限': mask=x.bt_rank<=threshold
+    else:
+        z=2 if '2σ' in condition else 1
+        mask=x.z>=z if '≥' in condition else x.z<=-z
+    mask &= valid
+    st.caption('估值来源：'+str(x.attrs.get('valuation_source','中证全指'))+'；价格来源：'+str(x.attrs.get('price_source','上证指数')))
+    st.caption('信号日收盘后观察，下一交易日收盘入场；持有20/60/120/250个交易日后收盘退出。收益扣除双边成本；回撤按价格路径计算，不含成本。')
+    st.warning('历史PE数据未核验财报实际披露时点或历史修订；前复权及跨源一致性尚未独立核验。结果仅为探索性历史研究，不是无未来信息偏差的实盘验证。')
+    coverage=x.erp.notna().mean()*100 if len(x) else 0
+    st.caption(f'全历史ERP覆盖率：{coverage:.2f}%（按价格记录）；正式有效信号候选日：{int(mask.sum())}；有效分位日：{int(valid.sum())}。')
+    if coverage<90: st.warning('估值历史存在缺口，可能影响样本代表性。')
+    results={h:event_samples(x,mask,h,cost,independent) for h in (20,60,120,250)}
+    table=pd.DataFrame([{'持有交易日':h,**event_stats(r)} for h,r in results.items()])
+    fmt={c:'{:.2%}' for c in ['平均收益率','中位收益率','胜率','最差持有期回撤']}
+    st.dataframe(table.style.format(fmt,na_rep='—'),hide_index=True)
+    if (table['样本数']<10).any(): st.warning('部分周期不足10个完整样本，统计稳定性较弱。')
+    h=st.selectbox('图表及估值区间对比周期',[20,60,120,250],index=2)
+    r=results[h]; view=x.loc[valid.index[valid][0]:] if valid.any() else x.iloc[:0]
+    f=go.Figure(go.Scatter(x=view.index,y=view.close,name='价格'))
+    if len(r): f.add_scatter(x=r['信号日期'],y=x.close.reindex(r['信号日期']).to_numpy(),mode='markers',name='有效信号',marker=dict(color='#b94b50',size=7))
+    f.update_layout(template='plotly_white',height=380,dragmode='pan',legend=dict(orientation='h',y=1.12)); f.update_xaxes(tickformat='%Y/%m',hoverformat='%Y/%m/%d'); f.update_yaxes(fixedrange=True)
+    st.plotly_chart(f,use_container_width=True,config={'displaylogo':False,'scrollZoom':False})
+    bins=[]
+    for lo in range(0,100,20):
+        m=valid & (x.bt_rank>=lo) & ((x.bt_rank<lo+20) if lo<80 else (x.bt_rank<=100))
+        rr=event_samples(x,m,h,cost,independent); bins.append({'分位区间':f'{lo}–{lo+20}%',**event_stats(rr)})
+    bt=pd.DataFrame(bins); st.subheader('不同估值区间的未来收益')
+    st.dataframe(bt.style.format(fmt,na_rep='—'),hide_index=True)
+    fig=go.Figure(go.Bar(x=bt['分位区间'],y=bt['平均收益率']*100,marker_color=['#6489b5' if v<0 else '#b94b50' for v in bt['平均收益率']]))
+    fig.update_layout(template='plotly_white',height=320,yaxis_title='平均收益率（%）'); st.plotly_chart(fig,use_container_width=True,config={'displaylogo':False})
+    st.caption('各分位区间独立抽样，跨区间持有期可能重叠；不是组合净值回测。')
+    detail=pd.concat(results.values(),ignore_index=True)
+    for c in ['信号日期','入场日期','退出日期']: detail[c]=detail[c].map(date_label)
+    st.download_button('导出完整信号明细 CSV',detail.to_csv(index=False).encode('utf-8-sig'),'event_backtest.csv')
+    with st.expander('原版大盘动态仓位回测'):
+        if target=='大盘':
+            old=band_backtest(x,cost)
+            if years: old=old.loc[old.index>=x.index.max()-pd.DateOffset(years=years)]
+            if len(old)>=30:
+                st.dataframe(pd.DataFrame({'策略':metrics(old.strategy),'指数持有':metrics(old.benchmark)}).style.format('{:.2%}'))
+                st.line_chart((1+old[['strategy','benchmark']]).cumprod().rename(columns={'strategy':'策略','benchmark':'指数持有'}))
+                st.download_button('导出原版回测',old.to_csv().encode('utf-8-sig'),'backtest.csv')
+        else: st.caption('原版动态仓位回测仅适用于大盘。')
+
 mode=st.radio('功能',['大盘','个股','批量导入','我的自选','估值对比','历史回测'],horizontal=True,label_visibility='collapsed')
 years=st.selectbox('时间范围',[0,1,3,5,10],format_func=lambda n:'全部' if n==0 else f'近{n}年')
 if st.button('立即刷新'):
@@ -515,6 +599,7 @@ if st.button('立即刷新'):
     st.session_state.pop('batch_result',None)
     st.session_state.pop('watch_result',None)
     st.session_state.pop('compare_result',None)
+    st.session_state.pop('bt_data',None)
 @st.fragment(run_every='15m')
 def main():
     try:
@@ -599,12 +684,7 @@ def main():
         elif mode=='我的自选':
             watch_page(years)
         else:
-            cost=st.number_input('单边成本（%）',0.,2.,.1)/100; x=with_progress(market); r=band_backtest(x,cost)
-            if years: r=r.loc[r.index>=x.index.max()-pd.DateOffset(years=years)]
-            if len(r)<30: st.warning('样本不足'); return
-            st.caption('按标准差五档模拟权益权重20/35/50/65/80%；次日收盘调仓；现金零收益；指数不含股息。')
-            nav=(1+r[['strategy','benchmark']]).cumprod().rename(columns={'strategy':'策略','benchmark':'指数持有'}); f=go.Figure([go.Scatter(x=nav.index,y=nav[c],name=c) for c in nav]); f.update_layout(template='plotly_white',dragmode='pan',font=dict(size=16),height=400); f.update_yaxes(fixedrange=True); f.update_xaxes(type='date', fixedrange=False, hoverformat='%Y/%-m/%-d', tickformat='%-m/%-d', tickformatstops=[dict(dtickrange=[None, 'M1'], value='%-m/%-d'), dict(dtickrange=['M1', 'M12'], value='%Y/%-m'), dict(dtickrange=['M12', None], value='%Y')]); f.update_traces(xhoverformat='%Y/%-m/%-d'); st.plotly_chart(f,use_container_width=True,config={'scrollZoom':False,'displaylogo':False,'displayModeBar':True,'modeBarButtonsToRemove':['zoom2d','pan2d','select2d','lasso2d','autoScale2d','toImage']}); st.dataframe(pd.DataFrame({'策略':metrics(r.strategy),'指数持有':metrics(r.benchmark)}).style.format('{:.2%}'))
-            st.download_button('导出回测',r.to_csv().encode('utf-8-sig'),'backtest.csv')
+            research_page(years)
     except Exception as e: st.error('数据获取或计算失败，没有使用模拟行情。'); st.code(str(e))
 main()
 st.caption('来源：AKShare 转接中证指数、新浪、东方财富、百度股市通及国债收益率。页面开启时每15分钟尝试刷新。滚动参考线仅使用此前10年数据，大盘至少252个有效样本；个股120至251个此前样本仅供参考，252个起才显示正式观察区。')

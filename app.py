@@ -1,9 +1,9 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 import time
 import hashlib
 import logging
 import uuid
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 import pandas as pd
 import streamlit as st
 import akshare as ak
@@ -1318,26 +1318,57 @@ def finance_card_supplements(details, code, report_date, disclosed):
     }
 
 
-@st.cache_data(ttl=86400,show_spinner=False)
+@st.cache_resource(show_spinner=False)
+def finance_workers():
+    # A timed-out provider may still be finishing. Bound running work across sessions.
+    return ThreadPoolExecutor(max_workers=6), BoundedSemaphore(6)
+
+
+def finance_source(code, api, kwargs):
+    raw = getattr(ak, api)(**kwargs)
+    if 'SECURITY_CODE' in raw:
+        actual = raw['SECURITY_CODE'].astype(str).str.strip().str.removesuffix('.0').str.zfill(6)
+        if not actual.eq(code).all():
+            raise ValueError('数据源返回证券代码与查询不一致')
+    return finance_normalize(raw)
+
+
+@st.cache_data(ttl=600,show_spinner=False)
 def finance_fetch(code,full=False):
     symbol=('SH' if code.startswith('6') else 'BJ' if code.startswith(('4','8','92')) else 'SZ')+code
     attempts=[]; frames=[]
-    sources=[('东方财富指标','stock_financial_analysis_indicator_em',dict(symbol=symbol,indicator='按报告期')),('同花顺摘要','stock_financial_abstract_ths',dict(symbol=code,indicator='按报告期')),('新浪指标','stock_financial_analysis_indicator',dict(symbol=code,start_year=str(pd.Timestamp.now().year-11)))]
+    sources=[('东方财富指标','stock_financial_analysis_indicator_em',dict(symbol=symbol,indicator='按报告期')),('新浪指标','stock_financial_analysis_indicator',dict(symbol=code,start_year=str(pd.Timestamp.now().year-11)))]
     sources += [('东方财富利润表','stock_profit_sheet_by_report_em',dict(symbol=symbol)),('东方财富资产负债表','stock_balance_sheet_by_report_em',dict(symbol=symbol)),('东方财富现金流量表','stock_cash_flow_sheet_by_report_em',dict(symbol=symbol))]
-    for i,(name,api,kw) in enumerate(sources):
-        if i>=1 and frames and not full:
-            f=max(frames,key=lambda pair:(pair[1].index.max(),int(pair[1].iloc[-1].notna().sum())))[1]
-            if all(k in f and pd.notna(f.iloc[-1].get(k)) for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率','净资产','合并净利润']) and (pd.Timestamp.now().normalize()-f.index[-1]).days<=190: break
-        # Cached function must not mutate external Streamlit elements.
+    if full:
+        if hasattr(ak, 'stock_financial_abstract_ths'):
+            sources.append(('同花顺摘要','stock_financial_abstract_ths',dict(symbol=code,indicator='按报告期')))
+        else:
+            attempts.append('同花顺摘要：当前 AKShare 未提供原摘要接口')
+    executor, slots = finance_workers()
+    futures = {}
+    for name, api, kwargs in sources:
+        if not slots.acquire(blocking=False):
+            attempts.append(name+'：接口繁忙，本次未发起')
+            continue
         try:
-            raw=getattr(ak,api)(**kw)
-            if 'SECURITY_CODE' in raw:
-                codes_found=raw['SECURITY_CODE'].astype(str).str.strip().str.removesuffix('.0').str.zfill(6)
-                if not codes_found.eq(code).all():
-                    raise ValueError('数据源返回证券代码与查询不一致')
-            f=finance_normalize(raw)
-            frames.append((name,f)); attempts.append(name+'：成功')
-        except Exception as e: attempts.append(name+'：'+str(e)[:100])
+            future = executor.submit(finance_source, code, api, kwargs)
+        except Exception:
+            slots.release()
+            raise
+        future.add_done_callback(lambda _: slots.release())
+        futures[name] = future
+
+    _, pending = wait(futures.values(), timeout=25)
+    for name, future in futures.items():
+        if future in pending:
+            future.cancel()
+            attempts.append(name+'：超过本次等待时限')
+            continue
+        try:
+            frames.append((name,future.result()))
+            attempts.append(name+'：成功')
+        except Exception as e:
+            attempts.append(name+'：'+str(e)[:100])
     if not frames: raise ValueError('；'.join(attempts))
     # Keep each provider's report intact; do not mix different providers in ratios.
     # Do not merge different disclosure versions or unknown report scopes.
@@ -1410,7 +1441,7 @@ def finance_scores(f,ordinary=False):
 def finance_panel(code):
     st.markdown('#### 💰 公司基本面分析 · '+code)
     if not st.checkbox('加载真实财报（按需查询）',key='fin_'+code): return {},{}
-    full=st.checkbox('同时获取三大报表及备用来源',key='finfull_'+code)
+    full=st.checkbox('尝试额外备用来源',key='finfull_'+code)
     ordinary=st.checkbox('确认属于普通非金融企业（启用通用偿债及现金流评分）',key='finordinary_'+code)
     active=st.session_state.get('active_query_v715')
     try:
@@ -2107,7 +2138,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.11')
+st.markdown('### 股债性价比 ✨ V7.1.12')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

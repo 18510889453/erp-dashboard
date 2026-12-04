@@ -268,3 +268,47 @@ def test_finance_statement_details_keep_period_and_source():
     assert not supplements(details, "603773", report, pd.NaT)
     assert not supplements(details, "603773", report, pd.Timestamp("2026-10-31"))
     assert not supplements(details, "603773", pd.Timestamp("2026-06-30"), notice)
+
+
+def test_finance_deadline_returns_completed_statements():
+    from concurrent.futures import Future
+    from threading import BoundedSemaphore
+    from types import SimpleNamespace
+
+    source=next(node for node in ast.parse(SOURCE).body
+                if isinstance(node, ast.FunctionDef) and node.name == "finance_fetch")
+    source.decorator_list=[]
+    frame=pd.DataFrame({"经营现金流": [-5.]}, index=pd.to_datetime(["2026-09-30"]))
+    in_flight=Future()
+    assert in_flight.set_running_or_notify_cancel()
+
+    class Executor:
+        def submit(self, fetch, code, api, kwargs):
+            if api.endswith("cash_flow_sheet_by_report_em"):
+                future=Future()
+                future.set_result(frame)
+                return future
+            return in_flight
+
+    slots=BoundedSemaphore(6)
+
+    def deadline(futures, timeout):
+        assert timeout == 25
+        return {future for future in futures if future.done()}, {in_flight}
+
+    namespace = {
+        "pd": pd, "ak": SimpleNamespace(), "wait": deadline,
+        "finance_workers": lambda: (Executor(), slots),
+        "finance_source": lambda *args: None,
+        "finance_statement_details": lambda *args: [],
+    }
+    exec(compile(ast.Module(body=[source], type_ignores=[]), "finance_fetch", "exec"), namespace)
+    result=namespace["finance_fetch"]("603773")
+    assert result.iloc[-1]["经营现金流"] == -5
+    assert result.attrs["storage_status"] == "东方财富现金流量表"
+    assert sum("超过本次等待时限" in item for item in result.attrs["attempts"]) == 4
+    assert slots.acquire(blocking=False)
+    assert slots.acquire(blocking=False)
+    assert not slots.acquire(blocking=False)
+    in_flight.set_result(frame)
+    assert slots.acquire(blocking=False)

@@ -193,7 +193,7 @@ def test_old_responses_cannot_replace_ready_or_new_requests():
 
 def test_finance_normalization_preserves_scope_units_and_latest_disclosure():
     start = SOURCE.index("FIN_FIELDS=")
-    end = SOURCE.index("@st.cache_data", start)
+    end = SOURCE.index("@st.cache_resource", start)
     import numpy as np
     namespace = {"pd": pd, "np": np}
     exec(compile(SOURCE[start:end], "finance_normalization", "exec"), namespace)
@@ -229,7 +229,7 @@ def test_finance_statement_details_keep_period_and_source():
     import numpy as np
 
     start = SOURCE.index("FIN_FIELDS=")
-    end = SOURCE.index("@st.cache_data", start)
+    end = SOURCE.index("@st.cache_resource", start)
     namespace = {"pd": pd, "np": np}
     exec(compile(SOURCE[start:end], "finance_statement_details", "exec"), namespace)
     normalize = namespace["finance_normalize"]

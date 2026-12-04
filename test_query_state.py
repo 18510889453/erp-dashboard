@@ -249,9 +249,15 @@ def test_finance_statement_details_keep_period_and_source():
         "NOTICE_DATE": ["2026-10-30"],
         "ROEJQ": [-18.13],
     }))
+    profit = normalize(pd.DataFrame({
+        "REPORT_DATE": ["2026-09-30"],
+        "NOTICE_DATE": ["2026-10-30"],
+        "OPERATE_INCOME": [1_000_000.],
+        "TOTAL_OPERATE_INCOME": [1_200_000.],
+    }))
     details = namespace["finance_statement_details"]([
         ("东方财富资产负债表", balance), ("东方财富现金流量表", cash),
-        ("东方财富指标", roe),
+        ("东方财富指标", roe), ("东方财富利润表", profit),
     ], "603773")
     rows = {entry["指标"]: entry for entry in details}
     assert rows["经营现金流"]["证券代码"] == "603773"
@@ -269,7 +275,10 @@ def test_finance_statement_details_keep_period_and_source():
     report = pd.Timestamp("2026-09-30")
     notice = pd.Timestamp("2026-10-30")
     matched = supplements(details, "603773", report, notice)
-    assert set(matched) == {"经营现金流", "ROE"}
+    assert set(matched) == {"经营现金流", "ROE", "收入"}
+    assert matched["收入"]["数值"] == 1_000_000.
+    assert matched["收入"]["来源字段"] == "OPERATE_INCOME"
+    assert rows["营业总收入"]["数值"] == 1_200_000.
     assert matched["经营现金流"]["数值"] == 33_775_042.65
     assert not supplements(details, "600519", report, notice)
     assert not supplements(details, "603773", report, pd.NaT)

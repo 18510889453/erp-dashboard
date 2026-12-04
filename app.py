@@ -1306,7 +1306,12 @@ def finance_statement_details(frames, code):
 def finance_card_supplements(details, code, report_date, disclosed):
     if pd.isna(disclosed):
         return {}
-    sources = {'经营现金流': '东方财富现金流量表', '负债率': '东方财富资产负债表', 'ROE': '东方财富指标'}
+    sources = {
+        '收入': '东方财富利润表',
+        '经营现金流': '东方财富现金流量表',
+        '负债率': '东方财富资产负债表',
+        'ROE': '东方财富指标',
+    }
     return {
         item['指标']: item
         for item in details
@@ -1472,7 +1477,7 @@ def finance_panel(code):
         supplemental=supplements.get(k) if pd.isna(v) else None
         if supplemental is not None:
             v=supplemental['数值']
-        label=('年度ROE' if a.name.month==12 and a.name.day==31 else '报告期累计ROE') if k=='ROE' else k
+        label=('年度ROE' if a.name.month==12 and a.name.day==31 else '报告期累计ROE') if k=='ROE' else '营业收入' if k=='收入' else k
         st.metric(label,'暂无数据' if pd.isna(v) else f'{v:.2f}%' if k in ('ROE','毛利率','负债率') else f'{v/1e8:.2f}亿元')
         if supplemental is not None:
             st.caption(f"补充来源：{supplemental['报表来源']}｜{supplemental['来源字段']}")
@@ -2143,7 +2148,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.13')
+st.markdown('### 股债性价比 ✨ V7.1.14')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

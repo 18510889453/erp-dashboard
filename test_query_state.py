@@ -189,3 +189,37 @@ def test_old_responses_cannot_replace_ready_or_new_requests():
             assert run(old["identity"], old["adjust"], old["deep"], fetch) is None
             assert stub.session_state[key] is replacement
     assert ready["frame"].iloc[0]["close"] == 1500.
+
+
+def test_finance_normalization_preserves_scope_units_and_latest_disclosure():
+    start = SOURCE.index("FIN_FIELDS=")
+    end = SOURCE.index("@st.cache_data", start)
+    import numpy as np
+    namespace = {"pd": pd, "np": np}
+    exec(compile(SOURCE[start:end], "finance_normalization", "exec"), namespace)
+    normalize = namespace["finance_normalize"]
+    frame = normalize(pd.DataFrame({
+        "报告期": ["2024-09-30", "2024/09/30", "2023-09-30", "2024-09-30"],
+        "公告日期": ["2024-11-02", "2024-10-28", "2023-08-20", "2099-01-01"],
+        "OPERATE_INCOME": ["—", "—", "—", "—"],
+        "营业收入(万元)": [100, 99, 80, 987],
+        "营业总收入": ["2亿元", "2亿元", "1亿元", "2亿元"],
+        "归母净利润": ["(12万元)", "-10万元", "−20万元", "3亿元"],
+        "经营活动产生的现金流量净额": ["−5万元", "—", "0", "—"],
+        "加权净资产收益率": ["−18.13％", "—", "—", "—"],
+        "营业成本": ["120万元", "60万元", "—", "—"],
+    }))
+    current = frame.loc["2024-09-30"]
+    previous = frame.loc["2023-09-30"]
+    assert current["披露日期"] == pd.Timestamp("2024-11-02")
+    assert pd.isna(previous["披露日期"])
+    assert current["收入"] == 1_000_000
+    assert current["营业总收入"] == 200_000_000
+    assert current["归母利润"] == -120_000
+    assert current["经营现金流"] == -50_000
+    assert current["ROE"] == -18.13
+    assert current["毛利率"] == -20.
+    assert pd.isna(previous["毛利率"])
+    assert previous["经营现金流"] == 0
+    assert frame.attrs["field_columns"]["收入"] == "营业收入(万元)"
+    assert "同表计算" in frame.attrs["field_columns"]["毛利率"]

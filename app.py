@@ -1202,45 +1202,72 @@ FIN_FIELDS={'收入':['TOTALOPERATEREVE','营业总收入','营业收入'],'归�
 FIN_FIELDS['收入']=['OPERATE_INCOME','营业收入','营业收入(元)','营业收入(万元)','营业收入(亿元)']
 FIN_FIELDS['归母利润'] += ['PARENT_NETPROFIT','归属于母公司所有者的净利润','归属于上市公司股东的净利润','归母净利润(元)','归母净利润(万元)','归母净利润(亿元)']
 FIN_FIELDS['经营现金流'] += ['NETCASH_OPERATE','经营活动现金流量净额','经营活动产生的现金流量净额(元)','经营活动产生的现金流量净额(万元)']
-FIN_FIELDS['披露日期'] += ['UPDATE_DATE'] if False else ['公告时间','首次公告日期']
+FIN_FIELDS['披露日期'] += ['公告时间','首次公告日期']
 FIN_FIELDS['营业总收入']=['TOTALOPERATEREVE','TOTAL_OPERATE_INCOME','营业总收入']
 FIN_FIELDS['收入同比']=['OPERATE_INCOME_YOY','营业收入同比增长率(%)','营业收入同比增长率']
 FIN_FIELDS['归母利润'] += ['归属于母公司股东的净利润(元)','归属于母公司股东的净利润(万元)']
 FIN_FIELDS['经营现金流'] += ['NET_CASH_OPERATE','经营活动产生的现金流量净额(亿元)']
 FIN_FIELDS.update({'总资产':['TOTAL_ASSETS','资产总计'],'总负债':['TOTAL_LIABILITIES','负债合计'],'营业成本':['OPERATE_COST','营业成本']})
 def finance_number(series, field, column):
-    text=series.astype(str).str.replace(',','',regex=False).str.strip()
-    scale=1e8 if '亿元' in column else 1e4 if '万元' in column else 1
-    if field in ('ROE','毛利率','负债率','收入同比','利润同比','流动比率','速动比率'): scale=1
-    factor=pd.Series(scale,index=series.index,dtype=float)
-    for unit,mult in [('亿元',1e8),('万元',1e4),('元',1)]:
-        mask=text.str.endswith(unit) & ~text.str.endswith(('亿元','万元')) if unit=='元' else text.str.endswith(unit)
-        factor.loc[mask]=mult
-    return pd.to_numeric(text.str.replace(r'(亿元|万元|元|%)$','',regex=True),errors='coerce')*factor
+    text = (series.astype(str).str.replace(',', '', regex=False).str.strip()
+            .str.replace('−', '-', regex=False)
+            .str.replace(r'^[(（](.+)[)）]$', r'-\1', regex=True))
+    ratios = {'ROE','毛利率','负债率','收入同比','利润同比','流动比率','速动比率'}
+    if field in ratios:
+        return pd.to_numeric(text.str.replace(r'[%％]$', '', regex=True), errors='coerce')
+    factor = pd.Series(1e8 if '亿元' in column else 1e4 if '万元' in column else 1,
+                       index=series.index, dtype=float)
+    units = text.str.extract(r'(亿元|万元|元)$', expand=False)
+    factor = units.map({'亿元': 1e8, '万元': 1e4, '元': 1}).fillna(factor)
+    return pd.to_numeric(text.str.replace(r'(亿元|万元|元)$', '', regex=True), errors='coerce') * factor
+
 
 def finance_normalize(raw):
-    d=next((c for c in ['REPORT_DATE','报告期','报告日期','日期','报告时间'] if c in raw),None)
-    if d is None: raise ValueError('缺少报告期字段')
-    field_columns={}
-    out=pd.DataFrame(index=pd.to_datetime(raw[d].astype(str),errors='coerce').dt.normalize().to_numpy())
-    for k,aliases in FIN_FIELDS.items():
-        c=next((a for a in aliases if a in raw and raw[a].notna().any()),None)
-        if c is not None:
-            field_columns[k]=c
-            out[k]=(pd.to_datetime(raw[c],errors='coerce') if k=='披露日期' else finance_number(raw[c],k,c)).to_numpy()
-    if {'收入','营业成本'}<=set(out):
-        derived=100*(out['收入']-out['营业成本'])/out['收入'].where(out['收入']>0)
-        out['毛利率']=out.get('毛利率',derived).combine_first(derived)
-    if {'总资产','总负债'}<=set(out):
-        derived=100*out['总负债']/out['总资产'].where(out['总资产']>0)
-        out['负债率']=out.get('负债率',derived).combine_first(derived)
-    today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
-    out=out.loc[out.index.notna() & (out.index<=today)]
-    if '披露日期' in out: out=out.loc[out['披露日期'].isna() | (out['披露日期']<=today)]
-    out=out.sort_index(); out=out.loc[~out.index.duplicated(keep='last')]
-    if out.empty or not any(k in out and out[k].notna().any() for k in FIN_FIELDS if k!='披露日期'): raise ValueError('无可识别财务指标')
-    out.attrs['field_columns']=field_columns
+    date_column = next((c for c in ['REPORT_DATE','报告期','报告日期','日期','报告时间'] if c in raw), None)
+    if date_column is None:
+        raise ValueError('缺少报告期字段')
+    field_columns = {}
+    report_dates = pd.to_datetime(raw[date_column].astype(str), format='mixed', errors='coerce').dt.normalize()
+    out = pd.DataFrame(index=report_dates.to_numpy())
+    for field, aliases in FIN_FIELDS.items():
+        for column in aliases:
+            if column not in raw:
+                continue
+            values = (pd.to_datetime(raw[column].astype(str), format='mixed', errors='coerce').dt.normalize()
+                      if field == '披露日期' else finance_number(raw[column], field, column))
+            if values.notna().any():
+                field_columns[field] = column
+                out[field] = values.to_numpy()
+                break
+    today = pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
+    out = out.loc[out.index.notna() & (out.index <= today)].copy()
+    if '披露日期' in out:
+        announced = out['披露日期']
+        out = out.loc[announced.isna() | announced.le(today)].copy()
+        out['披露日期'] = out['披露日期'].where(out['披露日期'] >= out.index)
+        out = out.sort_values('披露日期', kind='stable', na_position='first')
+    out = out.loc[~out.index.duplicated(keep='last')].sort_index()
+    for field, positive, other, operation in (
+        ('毛利率', '收入', '营业成本', '扣除'),
+        ('负债率', '总资产', '总负债', '比率'),
+    ):
+        if not {positive, other} <= set(out):
+            continue
+        base = out[positive].where(out[positive] > 0)
+        numerator = out[positive] - out[other] if operation == '扣除' else out[other]
+        derived = 100 * numerator / base
+        reported = out.get(field, pd.Series(np.nan, index=out.index))
+        filled = reported.isna() & derived.notna()
+        if filled.any():
+            formula = f'同表计算（{field_columns[positive]} / {field_columns[other]}）'
+            field_columns[field] = (field_columns[field] + '；缺项采用' + formula
+                                    if reported.notna().any() else formula)
+            out[field] = reported.combine_first(derived)
+    if out.empty or not any(k != '披露日期' and out[k].notna().any() for k in out):
+        raise ValueError('无可识别财务指标')
+    out.attrs['field_columns'] = field_columns
     return out
+
 
 @st.cache_data(ttl=86400,show_spinner=False)
 def finance_fetch(code,full=False):
@@ -1258,7 +1285,6 @@ def finance_fetch(code,full=False):
         except Exception as e: attempts.append(name+'：'+str(e)[:100])
     if not frames: raise ValueError('；'.join(attempts))
     # Keep each provider's report intact; do not mix different providers in ratios.
-    name,f=max(frames,key=lambda pair:(pair[1].index.max(),int(pair[1].iloc[-1].notna().sum())))
     # Do not merge different disclosure versions or unknown report scopes.
     # Prefer the latest coherent report with most core fields, not an incomplete EM frame.
     core=['收入','归母利润','ROE','毛利率','经营现金流','负债率','净资产','合并净利润']

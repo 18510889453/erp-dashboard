@@ -1,8 +1,9 @@
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 import time
 import hashlib
+import logging
 import uuid
-from threading import Lock
+from threading import BoundedSemaphore, Lock
 import pandas as pd
 import streamlit as st
 import akshare as ak
@@ -89,10 +90,123 @@ def start_request(identity, adjust, deep):
     clear_result_on_next_render()
     st.rerun()
 
+def active_export_frame(active, identity, request_id):
+    if not active or active['status'] != 'ready' or active['id'] != request_id:
+        return None
+    frame = active['frame']
+    expected = 'stock:' + identity if re.fullmatch(r'[0-9]{6}', identity) else identity
+    if active['identity'] != expected or frame is None or frame.empty:
+        return None
+    if active['adjust'] != frame.attrs.get('adjust'):
+        return None
+    actual = ('stock:' + frame.attrs['stock_code'] if frame.attrs.get('stock_code')
+              else 'idx:' + frame.attrs['index_code'] if frame.attrs.get('index_code')
+              else frame.attrs.get('dataset_identity'))
+    return frame if actual == expected else None
+
+
+@st.fragment
 def export_buttons(frame, filename, include_index=False, percent_points=None, ratios=(), identity=None, request_id=None):
-    # Fail closed: native static media URLs cannot be revoked reliably at query submission.
-    # No file bytes or download links are registered in this release.
-    st.warning('安全维护：CSV / Excel 文件下载暂时停用，防止旧请求文件错配。')
+    active = st.session_state.get('active_query_v715')
+    if identity is None or active_export_frame(active, identity, request_id) is None:
+        st.warning('当前页面尚未接入请求校验，CSV / Excel 暂不可下载。')
+        return
+
+    format_requested = export_format(request_id)
+    if format_requested is None:
+        return
+
+    current = st.session_state.get('active_query_v715')
+    snapshot = active_export_frame(current, identity, request_id)
+    if snapshot is None:
+        st.warning('查询已经切换，请从当前结果重新发起下载。')
+        return
+
+    data = snapshot.rename_axis('日期').reset_index()
+    metadata = {
+        '数据集': current['identity'],
+        '请求编号': request_id,
+        '价格口径': current['adjust'],
+        '查询模式': '深度' if current['deep'] else '极速',
+        '行情来源': snapshot.attrs.get('price_source'),
+        '估值来源': snapshot.attrs.get('valuation_source'),
+        '国债来源': snapshot.attrs.get('bond_source'),
+    }
+    if current['identity'].startswith(('etf:', 'idx:')):
+        data = data.rename(columns={'close': '基金收盘价' if current['identity'].startswith('etf:') else '指数收盘点位'})
+        metadata['数据内容'] = '历史行情'
+    for label, value in reversed(list(metadata.items())):
+        data.insert(0, label, value)
+    export_file(data, filename, request_id, format_requested, percent_points or (), ratios)
+
+
+def export_format(request_id):
+    csv_column, excel_column = st.columns(2)
+    csv_clicked = csv_column.button('下载 CSV', key=f'csv_{request_id}')
+    excel_clicked = excel_column.button('下载 Excel', key=f'excel_{request_id}')
+    if csv_clicked:
+        return 'csv'
+    if excel_clicked:
+        return 'xlsx'
+    return None
+
+
+def export_file(data, filename, request_id, format_requested, percent_points=(), ratios=()):
+    if format_requested == 'csv':
+        data = data.copy()
+        for column in data.select_dtypes(include=['object', 'string']).columns:
+            data[column] = data[column].map(
+                lambda value: "'" + value if isinstance(value, str)
+                and value.lstrip().startswith(('=', '+', '-', '@')) else value
+            )
+        content = data.to_csv(index=False).encode('utf-8-sig')
+        extension, mime = 'csv', 'text/csv'
+    else:
+        content = excel_bytes(data, percent_points=percent_points, ratios=ratios)
+        extension = 'xlsx'
+        mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    deliver_export(content, f'{filename}_{request_id[:8]}.{extension}', mime)
+
+
+def deliver_export(content, filename, mime):
+    import base64
+
+    delivery = st.components.v2.component(
+        'erp_verified_export',
+        html='<button type="button">保存文件</button> <span role="status"></span>',
+        js="""
+export default function({data, parentElement}) {
+  const status = parentElement.querySelector('span');
+  const button = parentElement.querySelector('button');
+  const disable = () => { button.disabled = true; };
+  const timer = setTimeout(() => {
+    disable();
+    status.textContent = '已过期，请重新发起下载';
+  }, 30000);
+  button.onclick = () => {
+    if (button.disabled || parentElement.host.closest('[data-stale="true"]')) return;
+    disable();
+    clearTimeout(timer);
+    const bytes = Uint8Array.from(atob(data.content), byte => byte.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bytes], {type: data.mime}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = data.filename;
+    button.after(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    status.textContent = '已发起浏览器下载';
+  };
+  return () => { clearTimeout(timer); disable(); button.onclick = null; };
+}
+""",
+    )
+    delivery(data={
+        'content': base64.b64encode(content).decode('ascii'),
+        'filename': filename,
+        'mime': mime,
+    }, key=f'delivery_{uuid.uuid4().hex}')
 
 
 def codes(text):
@@ -1028,6 +1142,7 @@ def security_history(kind,code):
     report_stage(5,'检查证券历史缓存')
     p=snapshot('security:v712:'+kind+':'+code,fetch,column='close')
     attrs=dict(p.attrs); p=p.set_index('date').sort_index(); p.attrs=attrs
+    p.attrs.update(dataset_identity=f'{kind}:{code}', adjust='不复权' if kind=='etf' else '指数点位')
     return p
 
 def index_valuation(code):
@@ -1043,11 +1158,16 @@ def index_valuation(code):
     if '历史快照' in p.attrs.get('storage_status',''): x.attrs['storage_status']=p.attrs['storage_status']
     return x
 
-def security_panel(key,years):
+def security_panel(key,years,export_history=False):
     kind,code=key.split(':'); names=typed_names({}); title=names.get(key,key)
     st.subheader(title+' · '+code)
     favorite_button(key,'typed_favorite_'+key)
-    p=with_progress(lambda:security_history(kind,code))
+    fetch=lambda:security_history(kind,code)
+    if export_history:
+        p=query_result(key,'不复权' if kind=='etf' else '指数点位',False,fetch)
+        if p is None: return
+    else:
+        p=with_progress(fetch)
     if p.empty: st.warning('暂无有效行情'); return
     st.metric('最新收盘价' if kind=='etf' else '最新指数点位',f'{p.close.iloc[-1]:.3f}')
     st.caption('行情日期：'+date_label(p.index[-1])+' · '+p.attrs.get('price_source','未知来源'))
@@ -1059,6 +1179,11 @@ def security_panel(key,years):
         st.caption('最终来源：'+p.attrs.get('price_source','未知'))
     view=p.loc[p.index>=p.index.max()-pd.DateOffset(years=years)] if years else p
     f=go.Figure(go.Scatter(x=view.index,y=view.close,name=title,line=dict(color='#E05260'))); time_axis(f); f.update_layout(height=360,template='plotly_white'); st.plotly_chart(f,use_container_width=True)
+    if export_history:
+        request_id=st.session_state['active_query_v715']['id']
+        st.caption(f'数据集：{key}｜请求编号：{request_id}｜口径：{p.attrs["adjust"]}')
+        with st.expander('导出行情数据'):
+            export_buttons(p,'data_'+key.replace(':','_'),identity=key,request_id=request_id)
     target=code if kind=='idx' else ETF_TRACK.get(code)
     if target:
         st.caption('指数估值：'+target+'（ETF展示跟踪指数估值，不是基金自身PE）' if kind=='etf' else '指数自身估值')
@@ -1077,70 +1202,194 @@ FIN_FIELDS={'收入':['TOTALOPERATEREVE','营业总收入','营业收入'],'归�
 FIN_FIELDS['收入']=['OPERATE_INCOME','营业收入','营业收入(元)','营业收入(万元)','营业收入(亿元)']
 FIN_FIELDS['归母利润'] += ['PARENT_NETPROFIT','归属于母公司所有者的净利润','归属于上市公司股东的净利润','归母净利润(元)','归母净利润(万元)','归母净利润(亿元)']
 FIN_FIELDS['经营现金流'] += ['NETCASH_OPERATE','经营活动现金流量净额','经营活动产生的现金流量净额(元)','经营活动产生的现金流量净额(万元)']
-FIN_FIELDS['披露日期'] += ['UPDATE_DATE'] if False else ['公告时间','首次公告日期']
+FIN_FIELDS['披露日期'] += ['公告时间','首次公告日期']
 FIN_FIELDS['营业总收入']=['TOTALOPERATEREVE','TOTAL_OPERATE_INCOME','营业总收入']
 FIN_FIELDS['收入同比']=['OPERATE_INCOME_YOY','营业收入同比增长率(%)','营业收入同比增长率']
 FIN_FIELDS['归母利润'] += ['归属于母公司股东的净利润(元)','归属于母公司股东的净利润(万元)']
 FIN_FIELDS['经营现金流'] += ['NET_CASH_OPERATE','经营活动产生的现金流量净额(亿元)']
 FIN_FIELDS.update({'总资产':['TOTAL_ASSETS','资产总计'],'总负债':['TOTAL_LIABILITIES','负债合计'],'营业成本':['OPERATE_COST','营业成本']})
+FIN_FIELDS.update({
+    '投资现金流': ['NETCASH_INVEST','投资活动产生的现金流量净额'],
+    '筹资现金流': ['NETCASH_FINANCE','筹资活动产生的现金流量净额'],
+})
+FIN_STATEMENTS = {
+    '东方财富指标': ('ROE',),
+    '东方财富利润表': ('收入','营业总收入','营业成本','归母利润','扣非利润','合并净利润','毛利率'),
+    '东方财富资产负债表': ('总资产','总负债','负债率','净资产','流动比率','商誉'),
+    '东方财富现金流量表': ('经营现金流','投资现金流','筹资现金流'),
+}
+
+
 def finance_number(series, field, column):
-    text=series.astype(str).str.replace(',','',regex=False).str.strip()
-    scale=1e8 if '亿元' in column else 1e4 if '万元' in column else 1
-    if field in ('ROE','毛利率','负债率','收入同比','利润同比','流动比率','速动比率'): scale=1
-    factor=pd.Series(scale,index=series.index,dtype=float)
-    for unit,mult in [('亿元',1e8),('万元',1e4),('元',1)]:
-        mask=text.str.endswith(unit) & ~text.str.endswith(('亿元','万元')) if unit=='元' else text.str.endswith(unit)
-        factor.loc[mask]=mult
-    return pd.to_numeric(text.str.replace(r'(亿元|万元|元|%)$','',regex=True),errors='coerce')*factor
+    text = (series.astype(str).str.replace(',', '', regex=False).str.strip()
+            .str.replace('−', '-', regex=False)
+            .str.replace(r'^[(（](.+)[)）]$', r'-\1', regex=True))
+    ratios = {'ROE','毛利率','负债率','收入同比','利润同比','流动比率','速动比率'}
+    if field in ratios:
+        return pd.to_numeric(text.str.replace(r'[%％]$', '', regex=True), errors='coerce')
+    factor = pd.Series(1e8 if '亿元' in column else 1e4 if '万元' in column else 1,
+                       index=series.index, dtype=float)
+    units = text.str.extract(r'(亿元|万元|元)$', expand=False)
+    factor = units.map({'亿元': 1e8, '万元': 1e4, '元': 1}).fillna(factor)
+    return pd.to_numeric(text.str.replace(r'(亿元|万元|元)$', '', regex=True), errors='coerce') * factor
+
 
 def finance_normalize(raw):
-    d=next((c for c in ['REPORT_DATE','报告期','报告日期','日期','报告时间'] if c in raw),None)
-    if d is None: raise ValueError('缺少报告期字段')
-    field_columns={}
-    out=pd.DataFrame(index=pd.to_datetime(raw[d].astype(str),errors='coerce').dt.normalize().to_numpy())
-    for k,aliases in FIN_FIELDS.items():
-        c=next((a for a in aliases if a in raw and raw[a].notna().any()),None)
-        if c is not None:
-            field_columns[k]=c
-            out[k]=(pd.to_datetime(raw[c],errors='coerce') if k=='披露日期' else finance_number(raw[c],k,c)).to_numpy()
-    if {'收入','营业成本'}<=set(out):
-        derived=100*(out['收入']-out['营业成本'])/out['收入'].where(out['收入']>0)
-        out['毛利率']=out.get('毛利率',derived).combine_first(derived)
-    if {'总资产','总负债'}<=set(out):
-        derived=100*out['总负债']/out['总资产'].where(out['总资产']>0)
-        out['负债率']=out.get('负债率',derived).combine_first(derived)
-    today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
-    out=out.loc[out.index.notna() & (out.index<=today)]
-    if '披露日期' in out: out=out.loc[out['披露日期'].isna() | (out['披露日期']<=today)]
-    out=out.sort_index(); out=out.loc[~out.index.duplicated(keep='last')]
-    if out.empty or not any(k in out and out[k].notna().any() for k in FIN_FIELDS if k!='披露日期'): raise ValueError('无可识别财务指标')
-    out.attrs['field_columns']=field_columns
+    date_column = next((c for c in ['REPORT_DATE','报告期','报告日期','日期','报告时间'] if c in raw), None)
+    if date_column is None:
+        raise ValueError('缺少报告期字段')
+    field_columns = {}
+    report_dates = pd.to_datetime(raw[date_column].astype(str), format='mixed', errors='coerce').dt.normalize()
+    out = pd.DataFrame(index=report_dates.to_numpy())
+    for field, aliases in FIN_FIELDS.items():
+        for column in aliases:
+            if column not in raw:
+                continue
+            values = (pd.to_datetime(raw[column].astype(str), format='mixed', errors='coerce').dt.normalize()
+                      if field == '披露日期' else finance_number(raw[column], field, column))
+            if values.notna().any():
+                field_columns[field] = column
+                out[field] = values.to_numpy()
+                break
+    today = pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
+    out = out.loc[out.index.notna() & (out.index <= today)].copy()
+    if '披露日期' in out:
+        announced = out['披露日期']
+        out = out.loc[announced.isna() | announced.le(today)].copy()
+        out['披露日期'] = out['披露日期'].where(out['披露日期'] >= out.index)
+        out = out.sort_values('披露日期', kind='stable', na_position='first')
+    out = out.loc[~out.index.duplicated(keep='last')].sort_index()
+    for field, positive, other, operation in (
+        ('毛利率', '收入', '营业成本', '扣除'),
+        ('负债率', '总资产', '总负债', '比率'),
+    ):
+        if not {positive, other} <= set(out):
+            continue
+        base = out[positive].where(out[positive] > 0)
+        numerator = out[positive] - out[other] if operation == '扣除' else out[other]
+        derived = 100 * numerator / base
+        reported = out.get(field, pd.Series(np.nan, index=out.index))
+        filled = reported.isna() & derived.notna()
+        if filled.any():
+            first, second = field_columns[positive], field_columns[other]
+            expression = f'({first} − {second}) ÷ {first}' if operation == '扣除' else f'{second} ÷ {first}'
+            formula = f'同表计算（{expression} × 100）'
+            field_columns[field] = (field_columns[field] + '；缺项采用' + formula
+                                    if reported.notna().any() else formula)
+            out[field] = reported.combine_first(derived)
+    if out.empty or not any(k != '披露日期' and out[k].notna().any() for k in out):
+        raise ValueError('无可识别财务指标')
+    out.attrs['field_columns'] = field_columns
     return out
 
-@st.cache_data(ttl=86400,show_spinner=False)
+
+def finance_statement_details(frames, code):
+    details = []
+    for source, frame in frames:
+        fields = FIN_STATEMENTS.get(source)
+        if fields is None:
+            continue
+        row = frame.iloc[-1]
+        columns = frame.attrs.get('field_columns', {})
+        for field in fields:
+            value = row.get(field)
+            if pd.notna(value):
+                details.append({
+                    '证券代码': code, '报表来源': source, '报告期': row.name,
+                    '披露日期': row.get('披露日期', pd.NaT), '指标': field,
+                    '数值': value, '单位': '%' if field in ('负债率','毛利率','ROE') else '倍' if field=='流动比率' else '元',
+                    '来源字段': columns.get(field, ''),
+                })
+    return details
+
+
+def finance_card_supplements(details, code, report_date, disclosed):
+    if pd.isna(disclosed):
+        return {}
+    sources = {
+        '收入': '东方财富利润表',
+        '经营现金流': '东方财富现金流量表',
+        '负债率': '东方财富资产负债表',
+        'ROE': '东方财富指标',
+    }
+    return {
+        item['指标']: item
+        for item in details
+        if item['指标'] in sources
+        and item['报表来源'] == sources[item['指标']]
+        and item['证券代码'] == code
+        and item['报告期'] == report_date
+        and pd.notna(item['披露日期'])
+        and item['披露日期'] == disclosed
+    }
+
+
+@st.cache_resource(show_spinner=False)
+def finance_workers():
+    # A timed-out provider may still be finishing. Bound running work across sessions.
+    return ThreadPoolExecutor(max_workers=6), BoundedSemaphore(6)
+
+
+def finance_source(code, api, kwargs):
+    raw = getattr(ak, api)(**kwargs)
+    if 'SECURITY_CODE' in raw:
+        actual = raw['SECURITY_CODE'].astype(str).str.strip().str.removesuffix('.0').str.zfill(6)
+        if not actual.eq(code).all():
+            raise ValueError('数据源返回证券代码与查询不一致')
+    if api == 'stock_financial_analysis_indicator_em' and 'SECUCODE' in raw:
+        if not raw['SECUCODE'].astype(str).str.upper().eq(kwargs['symbol']).all():
+            raise ValueError('数据源返回证券市场与查询不一致')
+    return finance_normalize(raw)
+
+
+@st.cache_data(ttl=600,show_spinner=False)
 def finance_fetch(code,full=False):
     symbol=('SH' if code.startswith('6') else 'BJ' if code.startswith(('4','8','92')) else 'SZ')+code
     attempts=[]; frames=[]
-    sources=[('东方财富指标','stock_financial_analysis_indicator_em',dict(symbol=symbol,indicator='按报告期')),('同花顺摘要','stock_financial_abstract_ths',dict(symbol=code,indicator='按报告期')),('新浪指标','stock_financial_analysis_indicator',dict(symbol=code,start_year=str(pd.Timestamp.now().year-11)))]
+    indicator_symbol=f'{code}.{symbol[:2]}'
+    sources=[('东方财富指标','stock_financial_analysis_indicator_em',dict(symbol=indicator_symbol,indicator='按报告期')),('新浪指标','stock_financial_analysis_indicator',dict(symbol=code,start_year=str(pd.Timestamp.now().year-11)))]
     sources += [('东方财富利润表','stock_profit_sheet_by_report_em',dict(symbol=symbol)),('东方财富资产负债表','stock_balance_sheet_by_report_em',dict(symbol=symbol)),('东方财富现金流量表','stock_cash_flow_sheet_by_report_em',dict(symbol=symbol))]
-    for i,(name,api,kw) in enumerate(sources):
-        if i>=1 and frames and not full:
-            f=max(frames,key=lambda pair:(pair[1].index.max(),int(pair[1].iloc[-1].notna().sum())))[1]
-            if all(k in f and pd.notna(f.iloc[-1].get(k)) for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率','净资产','合并净利润']) and (pd.Timestamp.now().normalize()-f.index[-1]).days<=190: break
-        # Cached function must not mutate external Streamlit elements.
+    if full:
+        if hasattr(ak, 'stock_financial_abstract_ths'):
+            sources.append(('同花顺摘要','stock_financial_abstract_ths',dict(symbol=code,indicator='按报告期')))
+        else:
+            attempts.append('同花顺摘要：当前 AKShare 未提供原摘要接口')
+    executor, slots = finance_workers()
+    futures = {}
+    for name, api, kwargs in sources:
+        if not slots.acquire(blocking=False):
+            attempts.append(name+'：接口繁忙，本次未发起')
+            continue
         try:
-            f=finance_normalize(getattr(ak,api)(**kw)); frames.append((name,f)); attempts.append(name+'：成功')
-        except Exception as e: attempts.append(name+'：'+str(e)[:100])
+            future = executor.submit(finance_source, code, api, kwargs)
+        except Exception:
+            slots.release()
+            raise
+        future.add_done_callback(lambda _: slots.release())
+        futures[name] = future
+
+    _, pending = wait(futures.values(), timeout=25)
+    for name, future in futures.items():
+        if future in pending:
+            future.cancel()
+            attempts.append(name+'：超过本次等待时限')
+            continue
+        try:
+            frames.append((name,future.result()))
+            attempts.append(name+'：成功')
+        except Exception as e:
+            attempts.append(name+'：'+str(e)[:100])
     if not frames: raise ValueError('；'.join(attempts))
     # Keep each provider's report intact; do not mix different providers in ratios.
-    name,f=max(frames,key=lambda pair:(pair[1].index.max(),int(pair[1].iloc[-1].notna().sum())))
     # Do not merge different disclosure versions or unknown report scopes.
     # Prefer the latest coherent report with most core fields, not an incomplete EM frame.
     core=['收入','归母利润','ROE','毛利率','经营现金流','负债率','净资产','合并净利润']
     name,f=max(frames,key=lambda pair:(pair[1].index.max(),sum(pd.notna(pair[1].iloc[-1].get(k)) for k in core)))
     f=f.copy()
     f.attrs['field_sources']={k:name+' / '+v for k,v in f.attrs.get('field_columns',{}).items()}
-    f.attrs.update(storage_status=name,attempts=attempts,stock_code=code,full=full); return f
+    f.attrs.update(storage_status=name,attempts=attempts,stock_code=code,full=full,
+                   statement_details=finance_statement_details(frames,code))
+    return f
 
 def finance_scores(f,ordinary=False):
     scores={}; values={}; risks=[]
@@ -1202,7 +1451,7 @@ def finance_scores(f,ordinary=False):
 def finance_panel(code):
     st.markdown('#### 💰 公司基本面分析 · '+code)
     if not st.checkbox('加载真实财报（按需查询）',key='fin_'+code): return {},{}
-    full=st.checkbox('同时获取三大报表及备用来源',key='finfull_'+code)
+    full=st.checkbox('尝试额外备用来源',key='finfull_'+code)
     ordinary=st.checkbox('确认属于普通非金融企业（启用通用偿债及现金流评分）',key='finordinary_'+code)
     active=st.session_state.get('active_query_v715')
     try:
@@ -1213,11 +1462,29 @@ def finance_panel(code):
         st.error('财报请求已失效，拒绝展示'); return {},{}
     if f.attrs.get('stock_code')!=code or f.attrs.get('full')!=full:
         st.error('财报身份或查询模式不一致，已停止展示'); return {},{}
-    a=f.iloc[-1]; st.caption('财报状态：已返回；核心字段 '+str(sum(pd.notna(a.get(k)) for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率']))+'/6；缺项不评分'); st.caption('财报证券：'+code); st.caption('报告期：'+date_label(a.name)+'｜来源：'+f.attrs['storage_status'])
+    a=f.iloc[-1]
+    statement_details=f.attrs.get('statement_details', [])
+    supplements=finance_card_supplements(statement_details,code,a.name,a.get('披露日期'))
+    fields=['收入','归母利润','ROE','毛利率','经营现金流','负债率']
+    available=sum(pd.notna(a.get(k)) or k in supplements for k in fields)
+    st.caption(f'财报状态：已返回；可显示核心字段 {available}/6；补充展示不改变评分')
+    st.caption('财报证券：'+code)
+    st.caption('报告期：'+date_label(a.name)+'｜来源：'+f.attrs['storage_status'])
     st.caption('营业总收入：'+(f"{a['营业总收入']/1e8:.2f}亿元" if pd.notna(a.get('营业总收入')) else '暂无数据'))
     st.caption('披露日期：'+(date_label(a['披露日期']) if pd.notna(a.get('披露日期')) else '未取得；不可用于历史评分回测'))
-    for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率']:
-        v=a.get(k,np.nan); st.metric(('年度ROE' if a.name.month==12 and a.name.day==31 else '报告期累计ROE') if k=='ROE' else k,('暂无数据' if pd.isna(v) else f'{v:.2f}%' if k in ['ROE','毛利率','负债率'] else f'{v/1e8:.2f}亿元'))
+    for k in fields:
+        v=a.get(k,np.nan)
+        supplemental=supplements.get(k) if pd.isna(v) else None
+        if supplemental is not None:
+            v=supplemental['数值']
+        label=('年度ROE' if a.name.month==12 and a.name.day==31 else '报告期累计ROE') if k=='ROE' else '营业收入' if k=='收入' else k
+        st.metric(label,'暂无数据' if pd.isna(v) else f'{v:.2f}%' if k in ('ROE','毛利率','负债率') else f'{v/1e8:.2f}亿元')
+        if supplemental is not None:
+            st.caption(f"补充来源：{supplemental['报表来源']}｜{supplemental['来源字段']}")
+    if statement_details:
+        with st.expander('分别查看利润表、资产负债表和现金流量表'):
+            st.caption('各表按自己的报告期、披露日期和来源显示。补充字段不参与跨报表评分。')
+            st.dataframe(pd.DataFrame(statement_details),hide_index=True)
     annual=f.loc[(f.index.month==12)&(f.index.day==31)]
     options=[k for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率'] if k in annual and annual[k].notna().any()]
     if options:
@@ -1881,7 +2148,11 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.6')
+st.markdown('### 股债性价比 ✨ V7.1.14')
+# Match this fingerprint against app.py from the release commit independently.
+source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')
+
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)
@@ -2216,19 +2487,29 @@ def query_result(identity, adjust, deep, fetch):
         try:
             frame = with_progress(fetch)
             current = st.session_state.get('active_query_v715')
-            if request_matches(current, active) and current['status'] == 'loading':
-                st.session_state['active_query_v715'] = request_accept(current, active, frame)
+            if not request_matches(current, active) or current['status'] != 'loading':
+                return None
+            st.session_state['active_query_v715'] = request_accept(current, active, frame)
         except Exception as exc:
             current = st.session_state.get('active_query_v715')
-            if request_matches(current, active) and current['status'] == 'loading':
-                st.session_state['active_query_v715'] = dict(
-                    active, status='error', frame=None, error=str(exc)[:250]
-                )
+            if not request_matches(current, active) or current['status'] != 'loading':
+                return None
+            st.session_state['active_query_v715'] = dict(
+                active, status='error', frame=None
+            )
+            logging.getLogger(__name__).warning(
+                'Query failed: identity=%s request=%s error=%s',
+                identity, active['id'], exc,
+            )
         # Discard progress and any partially rendered page before showing the terminal state.
         clear_result_on_next_render()
         st.rerun()
     if active['status'] == 'error':
-        st.error('查询失败：' + active.get('error', '未知错误'))
+        if identity.startswith(('stock:', 'etf:', 'idx:')):
+            message = '请核对证券代码。代码正确时，可稍后重试。'
+        else:
+            message = '暂时无法取得大盘数据，请稍后重试。'
+        st.error(f'查询失败：{message} 请求编号：{active["id"]}')
         if st.button('重试当前查询', key='retry_v715'):
             start_request(identity, adjust, deep)
         return None
@@ -2260,6 +2541,26 @@ def stock_query_controls():
     return code, adjust, deep, signature
 
 
+def invalidate_batch():
+    st.session_state.pop('batch_result', None)
+    clear_result_on_next_render()
+
+
+@st.fragment
+def batch_export(table, pool, batch_id):
+    format_requested = export_format(batch_id)
+    if format_requested is None:
+        return
+    saved = st.session_state.get('batch_result')
+    if (saved is None or saved[0] != pool or saved[5] != batch_id
+            or sorted(table['代码']) != sorted(pool)):
+        st.warning('批次已经切换，请重新查询后下载。')
+        return
+    data = table.copy()
+    data.insert(0, '批次编号', batch_id)
+    export_file(data, 'pool', batch_id, format_requested, ('ERP', '历史ERP', '历史分位'))
+
+
 def main(stock_controls):
     try:
         if mode=='大盘':
@@ -2270,11 +2571,11 @@ def main(stock_controls):
             st.markdown('#### 上证指数与ERP历史走势')
             show(x,'上证指数',years)
         elif mode=='ETF与指数':
-            kind=st.radio('品种',['ETF','指数'],horizontal=True,key='typed_kind',on_change=clear_result_on_next_render)
+            kind=st.radio('品种',['ETF','指数'],horizontal=True,key='typed_kind',on_change=invalidate_request)
             catalog=ETF_NAMES if kind=='ETF' else INDEX_NAMES
-            choice=st.selectbox('常用品种',['']+list(catalog),format_func=lambda c:catalog.get(c,'手动输入代码'),key='typed_choice',on_change=clear_result_on_next_render)
-            code=choice or st.text_input('六位证券代码',key='typed_query',on_change=clear_result_on_next_render)
-            if re.fullmatch(r'\d{6}',code): security_panel(('etf:' if kind=='ETF' else 'idx:')+code,years)
+            choice=st.selectbox('常用品种',['']+list(catalog),format_func=lambda c:catalog.get(c,'手动输入代码'),key=f'typed_choice_{kind}',on_change=invalidate_request)
+            code=choice or st.text_input('六位证券代码',key=f'typed_query_{kind}',on_change=invalidate_request)
+            if re.fullmatch(r'\d{6}',code): security_panel(('etf:' if kind=='ETF' else 'idx:')+code,years,export_history=True)
         elif mode=='个股':
             code, adjust, deep, signature = stock_controls
             if st.session_state.get('submitted_stock_v715') == signature:
@@ -2287,8 +2588,10 @@ def main(stock_controls):
         elif mode=='批量导入':
             keyword=st.text_input('🔍 按股票名称或代码筛选',placeholder='例如：银行、证券、6005',key='batch_name_query').strip()
             selected=[]
+            search_names={}
             if keyword:
-                names,matches,count=stock_search(keyword)
+                search_names,matches,count=stock_search(keyword)
+                names=search_names
                 if count<5000: st.caption('名称库可能不完整，可直接粘贴股票代码。')
                 if matches:
                     st.caption(f'找到 {len(matches)} 只匹配股票'+('，显示前100只' if len(matches)>100 else ''))
@@ -2296,13 +2599,17 @@ def main(stock_controls):
                     if st.button('＋ 加入批量清单',key='batch_add_names',disabled=not selected):
                         merged=list(dict.fromkeys(codes(st.session_state.get('batch_code_text',''))+selected))
                         if len(merged)>20: st.warning('每批最多20只，请减少选择。')
-                        else: st.session_state['batch_code_text']='\n'.join(merged)
+                        else:
+                            invalidate_batch()
+                            st.session_state['batch_code_text']='\n'.join(merged)
                 else: st.info('未找到匹配股票。')
-            text=st.text_area('粘贴股票代码（每批最多20只）',key='batch_code_text'); file=st.file_uploader('或上传 CSV、TXT、XLSX',type=['csv','txt','xlsx'])
+            text=st.text_area('粘贴股票代码（每批最多20只）',key='batch_code_text',on_change=invalidate_batch); file=st.file_uploader('或上传 CSV、TXT、XLSX',type=['csv','txt','xlsx'],on_change=invalidate_batch)
             if file: text+='\n'+(pd.read_excel(file,dtype=str,header=None).fillna('').to_csv(index=False,header=False) if file.name.endswith('.xlsx') else file.getvalue().decode('utf-8-sig'))
             pool=codes(text)
             if len(pool)>20: st.warning('请分批导入'); return
-            if st.button('🔍 开始查询') and pool:
+            if st.button('🔍 开始查询',key='start_batch_query') and pool:
+                st.session_state.pop('batch_result', None)
+                batch_id=uuid.uuid4().hex
                 started=time.monotonic()
                 progress=st.progress(0,text='准备查询：获取共享国债数据')
                 shared=bond()
@@ -2315,8 +2622,10 @@ def main(stock_controls):
                     tick=time.monotonic()
                     try:
                         x=stock(code,_shared_bond=shared)
+                        if x.attrs.get('stock_code') != code or x.attrs.get('adjust') != '不复权':
+                            raise ValueError('数据身份或价格口径不一致')
                         a=x.dropna(subset=['erp']).iloc[-1]
-                        return {'代码':code,'日期':str(date_label(a.name)),'行情日':date_label(x.close.last_valid_index()),'ERP日':date_label(a.name),'间隔自然日':(x.close.last_valid_index()-a.name).days,'ERP':a.erp if a.name==x.close.last_valid_index() else np.nan,'历史ERP':a.erp,'历史分位':a['rank'] if a.name==x.close.last_valid_index() else np.nan,'状态':('过期ERP（负PE或缺同日数据）' if a.name!=x.close.last_valid_index() else quality_status(x)),'耗时(秒)':round(time.monotonic()-tick,2),'行情来源':x.attrs.get('price_source',''),'估值来源':x.attrs.get('valuation_source','')},x
+                        return {'代码':code,'日期':str(date_label(a.name)),'行情日':date_label(x.close.last_valid_index()),'ERP日':date_label(a.name),'间隔自然日':(x.close.last_valid_index()-a.name).days,'ERP':a.erp if a.name==x.close.last_valid_index() else np.nan,'历史ERP':a.erp,'历史分位':a['rank'] if a.name==x.close.last_valid_index() else np.nan,'状态':('过期ERP（负PE或缺同日数据）' if a.name!=x.close.last_valid_index() else quality_status(x)),'耗时(秒)':round(time.monotonic()-tick,2),'行情来源':x.attrs.get('price_source',''),'估值来源':x.attrs.get('valuation_source',''),'国债来源':x.attrs.get('bond_source',''),'最新收盘价':x.close.dropna().iloc[-1]},x
                     except Exception as e:
                         return {'代码':code,'状态':str(e)[:150],'耗时(秒)':round(time.monotonic()-tick,2)},None
                 with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -2328,16 +2637,24 @@ def main(stock_controls):
                         progress.progress(len(rows)/len(pool),text=f'已完成 {len(rows)}/{len(pool)}（{len(rows)/len(pool):.0%}）：{futures[future]}')
                         output.dataframe(pd.DataFrame(rows))
                 output.empty()
-                st.session_state['batch_result']=(pool,pd.DataFrame(rows),histories,time.monotonic()-started,workers)
+                progress.empty()
+                st.session_state['batch_result']=(pool,pd.DataFrame(rows),histories,time.monotonic()-started,workers,batch_id)
             saved=st.session_state.get('batch_result')
-            if saved is not None and saved[0]==pool:
+            if saved is not None and len(saved)==6 and saved[0]==pool:
                 table=saved[1]
+                st.caption(f'批次编号：{saved[5]}｜价格口径：不复权')
                 st.caption(f'行情历史返回：{len(saved[2])}｜当前ERP：{int(table["ERP"].notna().sum()) if "ERP" in table else 0}｜历史ERP过期：{int(table["状态"].astype(str).str.startswith("过期ERP").sum())}｜未返回历史：{len(pool)-len(saved[2])}')
                 order=st.selectbox('排序',['原完成顺序','ERP','历史分位'])
                 if order in table.columns: table=table.sort_values(order,ascending=False,na_position='last')
-                with st.spinner('正在加载股票名称库（首次查询可能稍慢）'):
-                    names, name_count=stock_names()
-                if name_count<5000: st.caption(f'在线名称库获取 {name_count} 条，未匹配名称显示为股票代码。')
+                names=st.session_state.get('batch_names',FALLBACK_NAMES)
+                names={**names,**search_names}
+                if any(code not in names for code in pool):
+                    if st.button('补全证券名称',key='load_batch_names'):
+                        with st.spinner('正在加载股票名称库'):
+                            names,_=stock_names()
+                        st.session_state['batch_names']=names
+                    if any(code not in names for code in pool):
+                        st.caption('暂未匹配名称的证券显示代码。')
                 table=table.reset_index(drop=True).copy()
                 table.insert(0,'名称',table['代码'].map(names).fillna(table['代码']))
                 histories=saved[2]
@@ -2346,9 +2663,7 @@ def main(stock_controls):
                 for col in ['ERP','历史ERP','历史分位']:
                     if col in display: display[col]=display[col].map(lambda v:f'{v:.2f}%' if pd.notna(v) else '—')
                 event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='batch_table_'+order+'_'+','.join(pool))
-                export_table=table.copy()
-                export_table.insert(0,'批次编号',hashlib.sha256(str((saved[0],saved[3],saved[1].to_json())).encode()).hexdigest()[:16])
-                export_buttons(export_table,'pool')
+                batch_export(table,pool,saved[5])
                 if histories:
                     if st.button('★ 收藏全部查询成功的股票',key='batch_favorite_all'):
                         change_favorites(add=list(histories)); st.rerun()

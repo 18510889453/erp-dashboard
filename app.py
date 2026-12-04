@@ -1215,6 +1215,7 @@ FIN_FIELDS.update({
 FIN_STATEMENTS = {
     '东方财富指标': ('ROE',),
     '东方财富利润表': ('收入','营业总收入','营业成本','归母利润','扣非利润','合并净利润','毛利率'),
+    '东方财富利润表（近期）': ('收入',),
     '东方财富资产负债表': ('总资产','总负债','负债率','净资产','流动比率','商誉'),
     '东方财富现金流量表': ('经营现金流','投资现金流','筹资现金流'),
 }
@@ -1307,16 +1308,16 @@ def finance_card_supplements(details, code, report_date, disclosed):
     if pd.isna(disclosed):
         return {}
     sources = {
-        '收入': '东方财富利润表',
-        '经营现金流': '东方财富现金流量表',
-        '负债率': '东方财富资产负债表',
-        'ROE': '东方财富指标',
+        '收入': ('东方财富利润表', '东方财富利润表（近期）'),
+        '经营现金流': ('东方财富现金流量表',),
+        '负债率': ('东方财富资产负债表',),
+        'ROE': ('东方财富指标',),
     }
     return {
         item['指标']: item
         for item in details
         if item['指标'] in sources
-        and item['报表来源'] == sources[item['指标']]
+        and item['报表来源'] in sources[item['指标']]
         and item['证券代码'] == code
         and item['报告期'] == report_date
         and pd.notna(item['披露日期'])
@@ -1330,8 +1331,36 @@ def finance_workers():
     return ThreadPoolExecutor(max_workers=6), BoundedSemaphore(6)
 
 
+def recent_profit_statement(symbol):
+    from bs4 import BeautifulSoup
+
+    root = 'https://emweb.securities.eastmoney.com/PC_HSF10/NewFinanceAnalysis/'
+    label = '东方财富近期利润表'
+    page = direct_get(label, root+'Index', {'type': 'web', 'code': symbol.lower()}, encoding='utf-8')
+    company = BeautifulSoup(page, 'html.parser').find(id='hidctype')
+    if company is None or not company.get('value'):
+        raise ValueError('未取得公司报表类型')
+    params = {'companyType': company['value'], 'reportDateType': '0', 'code': symbol}
+    response = direct_get(label, root+'lrbDateAjaxNew', params)
+    dates = sorted({
+        str(row.get('REPORT_DATE', ''))[:10] for row in response.get('data', [])
+    } - {''}, reverse=True)
+    if not dates or not all(re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', day) for day in dates[:5]):
+        raise ValueError('未取得有效利润表报告期')
+    response = direct_get(label, root+'lrbAjaxNew', {
+        **params, 'reportType': '1', 'dates': ','.join(dates[:5]),
+    })
+    frame = pd.DataFrame(response.get('data', []))
+    if 'SECURITY_CODE' not in frame or 'REPORT_DATE' not in frame:
+        raise ValueError('近期利润表缺少证券身份或报告期')
+    if not frame['REPORT_DATE'].astype(str).str[:10].isin(dates[:5]).all():
+        raise ValueError('近期利润表返回报告期与请求不一致')
+    return frame
+
+
 def finance_source(code, api, kwargs):
-    raw = getattr(ak, api)(**kwargs)
+    fetch = recent_profit_statement if api == 'recent_profit_statement' else getattr(ak, api)
+    raw = fetch(**kwargs)
     if 'SECURITY_CODE' in raw:
         actual = raw['SECURITY_CODE'].astype(str).str.strip().str.removesuffix('.0').str.zfill(6)
         if not actual.eq(code).all():
@@ -1349,6 +1378,7 @@ def finance_fetch(code,full=False):
     indicator_symbol=f'{code}.{symbol[:2]}'
     sources=[('东方财富指标','stock_financial_analysis_indicator_em',dict(symbol=indicator_symbol,indicator='按报告期')),('新浪指标','stock_financial_analysis_indicator',dict(symbol=code,start_year=str(pd.Timestamp.now().year-11)))]
     sources += [('东方财富利润表','stock_profit_sheet_by_report_em',dict(symbol=symbol)),('东方财富资产负债表','stock_balance_sheet_by_report_em',dict(symbol=symbol)),('东方财富现金流量表','stock_cash_flow_sheet_by_report_em',dict(symbol=symbol))]
+    sources.append(('东方财富利润表（近期）','recent_profit_statement',dict(symbol=symbol)))
     if full:
         if hasattr(ak, 'stock_financial_abstract_ths'):
             sources.append(('同花顺摘要','stock_financial_abstract_ths',dict(symbol=code,indicator='按报告期')))
@@ -1384,7 +1414,8 @@ def finance_fetch(code,full=False):
     # Do not merge different disclosure versions or unknown report scopes.
     # Prefer the latest coherent report with most core fields, not an incomplete EM frame.
     core=['收入','归母利润','ROE','毛利率','经营现金流','负债率','净资产','合并净利润']
-    name,f=max(frames,key=lambda pair:(pair[1].index.max(),sum(pd.notna(pair[1].iloc[-1].get(k)) for k in core)))
+    primary=[pair for pair in frames if pair[0]!='东方财富利润表（近期）'] or frames
+    name,f=max(primary,key=lambda pair:(pair[1].index.max(),sum(pd.notna(pair[1].iloc[-1].get(k)) for k in core)))
     f=f.copy()
     f.attrs['field_sources']={k:name+' / '+v for k,v in f.attrs.get('field_columns',{}).items()}
     f.attrs.update(storage_status=name,attempts=attempts,stock_code=code,full=full,
@@ -2148,7 +2179,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.14')
+st.markdown('### 股债性价比 ✨ V7.1.15')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

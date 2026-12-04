@@ -1270,7 +1270,9 @@ def finance_normalize(raw):
         reported = out.get(field, pd.Series(np.nan, index=out.index))
         filled = reported.isna() & derived.notna()
         if filled.any():
-            formula = f'同表计算（{field_columns[positive]} / {field_columns[other]}）'
+            first, second = field_columns[positive], field_columns[other]
+            expression = f'({first} − {second}) ÷ {first}' if operation == '扣除' else f'{second} ÷ {first}'
+            formula = f'同表计算（{expression} × 100）'
             field_columns[field] = (field_columns[field] + '；缺项采用' + formula
                                     if reported.notna().any() else formula)
             out[field] = reported.combine_first(derived)
@@ -1298,6 +1300,22 @@ def finance_statement_details(frames, code):
                     '来源字段': columns.get(field, ''),
                 })
     return details
+
+
+def finance_card_supplements(details, code, report_date, disclosed):
+    if pd.isna(disclosed):
+        return {}
+    sources = {'经营现金流': '东方财富现金流量表', '负债率': '东方财富资产负债表'}
+    return {
+        item['指标']: item
+        for item in details
+        if item['指标'] in sources
+        and item['报表来源'] == sources[item['指标']]
+        and item['证券代码'] == code
+        and item['报告期'] == report_date
+        and pd.notna(item['披露日期'])
+        and item['披露日期'] == disclosed
+    }
 
 
 @st.cache_data(ttl=86400,show_spinner=False)
@@ -1403,12 +1421,25 @@ def finance_panel(code):
         st.error('财报请求已失效，拒绝展示'); return {},{}
     if f.attrs.get('stock_code')!=code or f.attrs.get('full')!=full:
         st.error('财报身份或查询模式不一致，已停止展示'); return {},{}
-    a=f.iloc[-1]; st.caption('财报状态：已返回；核心字段 '+str(sum(pd.notna(a.get(k)) for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率']))+'/6；缺项不评分'); st.caption('财报证券：'+code); st.caption('报告期：'+date_label(a.name)+'｜来源：'+f.attrs['storage_status'])
+    a=f.iloc[-1]
+    statement_details=f.attrs.get('statement_details', [])
+    supplements=finance_card_supplements(statement_details,code,a.name,a.get('披露日期'))
+    fields=['收入','归母利润','ROE','毛利率','经营现金流','负债率']
+    available=sum(pd.notna(a.get(k)) or k in supplements for k in fields)
+    st.caption(f'财报状态：已返回；可显示核心字段 {available}/6；补充展示不改变评分')
+    st.caption('财报证券：'+code)
+    st.caption('报告期：'+date_label(a.name)+'｜来源：'+f.attrs['storage_status'])
     st.caption('营业总收入：'+(f"{a['营业总收入']/1e8:.2f}亿元" if pd.notna(a.get('营业总收入')) else '暂无数据'))
     st.caption('披露日期：'+(date_label(a['披露日期']) if pd.notna(a.get('披露日期')) else '未取得；不可用于历史评分回测'))
-    for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率']:
-        v=a.get(k,np.nan); st.metric(('年度ROE' if a.name.month==12 and a.name.day==31 else '报告期累计ROE') if k=='ROE' else k,('暂无数据' if pd.isna(v) else f'{v:.2f}%' if k in ['ROE','毛利率','负债率'] else f'{v/1e8:.2f}亿元'))
-    statement_details=f.attrs.get('statement_details')
+    for k in fields:
+        v=a.get(k,np.nan)
+        supplemental=supplements.get(k) if pd.isna(v) else None
+        if supplemental is not None:
+            v=supplemental['数值']
+        label=('年度ROE' if a.name.month==12 and a.name.day==31 else '报告期累计ROE') if k=='ROE' else k
+        st.metric(label,'暂无数据' if pd.isna(v) else f'{v:.2f}%' if k in ('ROE','毛利率','负债率') else f'{v/1e8:.2f}亿元')
+        if supplemental is not None:
+            st.caption(f"补充来源：{supplemental['报表来源']}｜{supplemental['来源字段']}")
     if statement_details:
         with st.expander('分别查看利润表、资产负债表和现金流量表'):
             st.caption('各表按自己的报告期、披露日期和来源显示。补充字段不参与跨报表评分。')
@@ -2076,7 +2107,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.10')
+st.markdown('### 股债性价比 ✨ V7.1.11')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

@@ -258,3 +258,13 @@ def test_finance_statement_details_keep_period_and_source():
     assert rows["负债率"]["数值"] == 74
     assert rows["负债率"]["报表来源"] == "东方财富资产负债表"
     assert "ROE" not in rows
+    supplements = namespace["finance_card_supplements"]
+    report = pd.Timestamp("2026-09-30")
+    notice = pd.Timestamp("2026-10-30")
+    matched = supplements(details, "603773", report, notice)
+    assert set(matched) == {"经营现金流"}
+    assert matched["经营现金流"]["数值"] == 33_775_042.65
+    assert not supplements(details, "600519", report, notice)
+    assert not supplements(details, "603773", report, pd.NaT)
+    assert not supplements(details, "603773", report, pd.Timestamp("2026-10-31"))
+    assert not supplements(details, "603773", pd.Timestamp("2026-06-30"), notice)

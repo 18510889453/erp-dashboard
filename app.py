@@ -622,11 +622,19 @@ def bond_online():
     raise RuntimeError('国债接口失败：'+'；'.join(errors))
 @st.cache_data(ttl=900,show_spinner=False)
 def index_data(code):
-    raw=ak.index_hist_csindex(symbol=code,start_date=START,end_date=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d'))
+    end=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')
+    if code=='950125':
+        reply=direct_get('中证指数950125','https://www.csindex.com.cn/csindex-home/perf/index-perf',
+                         {'indexCode':code,'startDate':START,'endDate':end})
+        raw=pd.DataFrame(reply.get('data')).rename(columns={
+            'indexCode':'指数代码','tradeDate':'日期','close':'收盘','peg':'滚动市盈率',
+        })
+    else:
+        raw=ak.index_hist_csindex(symbol=code,start_date=START,end_date=end)
     if raw is None or raw.empty: raise ValueError('中证接口空响应：'+code)
     if '指数代码' not in raw: raise ValueError('中证接口缺少指数身份字段：'+code)
     if not raw['指数代码'].astype(str).str.strip().str.replace(r'\.0$','',regex=True).str.zfill(6).eq(code).all(): raise ValueError('中证回包指数身份不一致：'+code)
-    if not {'日期','滚动市盈率'}<=set(raw): raise ValueError('中证接口缺少日期或PE字段：'+code)
+    if '日期' not in raw: raise ValueError('中证接口缺少交易日期：'+code)
     return raw
 def market_online():
     report_stage(10, "获取大盘价格")
@@ -1112,7 +1120,7 @@ def with_progress(fetch):
 # Typed identifiers keep index codes separate from ordinary shares.
 INDEX_NAMES={'000852':'中证1000','000300':'沪深300','399673':'创业板50','000001':'上证指数','000016':'上证50','000905':'中证500','399001':'深证成指','399006':'创业板指','000985':'中证全指','000688':'科创50'}
 ETF_NAMES={'512880':'证券ETF国泰','588170':'科创半导体ETF','588080':'科创50ETF易方达'}
-# 950125 来自第二轮验收清单；估值回包仍须核验身份。
+# 950125 是基金招募说明书披露的跟踪指数。
 ETF_TRACK={'512880':'399975','588080':'000688','588170':'950125'}
 ETF_TRACK_NAMES={'512880':'中证全指证券公司指数','588170':'上证科创板半导体材料设备主题指数','588080':'上证科创板50成份指数'}
 INDEX_NAMES['399975']='中证全指证券公司指数'
@@ -1152,7 +1160,9 @@ def security_history(kind,code):
     end=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')
     today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
     mapping={'date':'date','close':'close'}
-    if kind=='etf':
+    if kind=='idx' and code=='950125':
+        sources=[('中证指数官方日线',lambda:clean(index_data(code),{'日期':'date','收盘':'close'}))]
+    elif kind=='etf':
         sources=[('新浪基金日线',lambda:clean(ak.fund_etf_hist_sina(symbol=symbol),mapping)),('新浪原始API',lambda:direct_sina(symbol)),('腾讯原始API',lambda:direct_qq_price(symbol,'')),('东方财富基金日线',lambda:clean(ak.fund_etf_hist_em(symbol=code,period='daily',start_date=START,end_date=end,adjust=''),{'日期':'date','收盘':'close'}))]
     else:
         sources=[('新浪原始API',lambda:direct_sina(symbol)),('新浪指数日线',lambda:clean(ak.index_zh_daily_sina(symbol=symbol),mapping)),('腾讯指数日线',lambda:clean(ak.index_zh_daily_tx(symbol=symbol,start_date=START,end_date=end),mapping)),('腾讯原始API',lambda:direct_qq_price(symbol,''))]
@@ -1182,19 +1192,40 @@ def security_history(kind,code):
     return p
 
 def index_valuation(code):
-    p=security_history('idx',code)
+    try:
+        p=security_history('idx',code)
+    except Exception as exc:
+        raise ValueError(f'指数 {code} 的历史点位不可用') from exc
     report_stage(85,'获取指数估值及国债')
     end=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')
-    providers=[('中证指数',lambda:clean(index_data(code),{'日期':'date','滚动市盈率':'pe'}))]
+    def official_pe():
+        raw=index_data(code)
+        if '滚动市盈率' not in raw:
+            raise ValueError('未返回滚动市盈率字段')
+        return clean(raw,{'日期':'date','滚动市盈率':'pe'})
+
+    providers=[('中证指数',official_pe)]
     if code in ('000001','399673'):
         for provider, key in [('Tushare','TUSHARE_TOKEN'),('理杏仁','LIXINGER_TOKEN')]:
             if os.environ.get(key):
                 providers.append((provider,lambda provider=provider:clean(backups.index_series(provider,code,end),{'date':'date','pe':'pe'})))
-    rates=bond()
+    rates=None
     errors=[]; usable=[]
     for label,fetch_pe in providers:
         try:
-            x=finish(combine(p.reset_index(),fetch_pe(),rates))
+            pe=fetch_pe()
+            if not pe.pe.gt(0).any():
+                raise ValueError('未返回有效滚动市盈率')
+        except Exception as e:
+            errors.append(label+' PE：'+str(e)[:100])
+            continue
+        if rates is None:
+            try:
+                rates=bond()
+            except Exception as exc:
+                raise ValueError('10年期国债收益率不可用，暂无法计算ERP') from exc
+        try:
+            x=finish(combine(p.reset_index(),pe,rates))
             usable.append((label,x))
             if x.erp.last_valid_index() == x.close.last_valid_index():
                 break
@@ -2241,7 +2272,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.18')
+st.markdown('### 股债性价比 ✨ V7.1.19')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

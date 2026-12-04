@@ -187,7 +187,7 @@ export default function({data, parentElement}) {
         'content': base64.b64encode(content).decode('ascii'),
         'filename': filename,
         'mime': mime,
-    }, key=f'delivery_{filename}')
+    }, key=f'delivery_{uuid.uuid4().hex}')
 
 
 def codes(text):

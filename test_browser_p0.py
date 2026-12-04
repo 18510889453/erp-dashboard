@@ -141,7 +141,8 @@ def test_browser_switch_while_financial_report_is_loading(browser_app):
         browser.close()
 
 
-def test_download_matches_active_request(browser_app):
+@pytest.mark.parametrize("embedded", [False, True], ids=["direct", "embedded"])
+def test_download_matches_active_request(browser_app, embedded):
     import pandas as pd
     from playwright.sync_api import expect, sync_playwright
 
@@ -150,22 +151,35 @@ def test_download_matches_active_request(browser_app):
         options = {"executable_path": binary, "args": ["--no-sandbox"]} if binary else {}
         browser = playwright.chromium.launch(**options)
         page = browser.new_page(accept_downloads=True)
-        page.goto(browser_app)
-        page.get_by_role("button", name="😋 股票选择 ▾").click()
-        field = page.get_by_role("textbox", name="🔍 搜索股票名称或代码")
+        app = page
+        if embedded:
+            wrapper = browser_app + "/test-host"
+            permissions = ("allow-forms allow-modals allow-popups allow-popups-to-escape-sandbox "
+                           "allow-same-origin allow-scripts allow-downloads")
+            page.route(wrapper, lambda route: route.fulfill(
+                content_type="text/html",
+                body=(f'<iframe title="streamlitApp" sandbox="{permissions}" '
+                      f'src="{browser_app}" style="width:100%;height:95vh"></iframe>'),
+            ))
+            page.goto(wrapper)
+            app = page.frame_locator('iframe[title="streamlitApp"]')
+        else:
+            page.goto(browser_app)
+        app.get_by_role("button", name="😋 股票选择 ▾").click()
+        field = app.get_by_role("textbox", name="🔍 搜索股票名称或代码")
         field.fill("600519")
         field.press("Enter")
-        expect(page.get_by_text("请确认代码、复权及查询模式后提交；旧结果已失效。")).to_be_visible()
-        page.get_by_role("button", name="🔍 提交个股查询").click()
-        header = page.get_by_text("数据集：600519｜请求编号：", exact=False)
+        expect(app.get_by_text("请确认代码、复权及查询模式后提交；旧结果已失效。")).to_be_visible()
+        app.get_by_role("button", name="🔍 提交个股查询").click()
+        header = app.get_by_text("数据集：600519｜请求编号：", exact=False)
         expect(header).to_be_visible()
         request_id = header.inner_text().split("请求编号：")[1].split("｜")[0]
-        page.get_by_text("导出数据", exact=True).click()
+        app.get_by_text("导出数据", exact=True).click()
 
         for label, reader in (("CSV", pd.read_csv), ("Excel", pd.read_excel)):
-            page.get_by_role("button", name=f"下载 {label}", exact=True).click()
+            app.get_by_role("button", name=f"下载 {label}", exact=True).click()
             with page.expect_download() as download:
-                page.get_by_role("button", name="保存文件", exact=True).click()
+                app.get_by_role("button", name="保存文件", exact=True).click()
             data = reader(download.value.path())
             assert set(data["请求编号"]) == {request_id}
             assert set(data["数据集"]) == {"stock:600519"}
@@ -173,23 +187,29 @@ def test_download_matches_active_request(browser_app):
             assert data.iloc[-1]["erp"] == 8.
             assert pd.to_datetime(data["日期"]).is_monotonic_increasing
 
+        app.get_by_role("button", name="下载 Excel", exact=True).click()
+        pending_save = app.get_by_role("button", name="保存文件", exact=True)
+        expect(pending_save).to_be_enabled()
         field.fill("603773")
         field.press("Enter")
-        expect(page.get_by_text("请确认代码、复权及查询模式后提交；旧结果已失效。")).to_be_visible()
-        expect(page.get_by_role("button", name="下载 CSV", exact=True)).to_have_count(0)
-        expect(page.get_by_role("button", name="下载 Excel", exact=True)).to_have_count(0)
+        expect(app.get_by_text("请确认代码、复权及查询模式后提交；旧结果已失效。")).to_be_visible()
+        expect(pending_save).to_have_count(0)
+        expect(app.get_by_role("button", name="下载 CSV", exact=True)).to_have_count(0)
+        expect(app.get_by_role("button", name="下载 Excel", exact=True)).to_have_count(0)
 
-        page.get_by_role("button", name="🤗 大盘", exact=True).click()
-        market = page.get_by_text("数据集：market:000985｜请求编号：", exact=False)
+        app.get_by_role("button", name="🤗 大盘", exact=True).click()
+        market = app.get_by_text("数据集：market:000985｜请求编号：", exact=False)
         expect(market).to_be_visible()
         market_request = market.inner_text().split("请求编号：")[1].split("｜")[0]
-        page.get_by_text("导出数据", exact=True).click()
-        page.get_by_role("button", name="下载 CSV", exact=True).click()
-        with page.expect_download() as download:
-            page.get_by_role("button", name="保存文件", exact=True).click()
-        market_data = pd.read_csv(download.value.path())
-        assert set(market_data["数据集"]) == {"market:000985"}
-        assert set(market_data["请求编号"]) == {market_request}
-        assert market_request != request_id
-        assert market_data.iloc[-1]["close"] == 3600.
+        app.get_by_text("导出数据", exact=True).click()
+        for label, reader in (("CSV", pd.read_csv), ("Excel", pd.read_excel)):
+            app.get_by_role("button", name=f"下载 {label}", exact=True).click()
+            with page.expect_download() as download:
+                app.get_by_role("button", name="保存文件", exact=True).click()
+            market_data = reader(download.value.path())
+            assert set(market_data["数据集"]) == {"market:000985"}
+            assert set(market_data["请求编号"]) == {market_request}
+            assert market_request != request_id
+            assert market_data.iloc[-1]["close"] == 3600.
+            assert market_data.iloc[-1]["erp"] == 8.
         browser.close()

@@ -1,6 +1,3 @@
-Warning: truncated output (original token count: 46056)
-Total output lines: 2797
-
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 import time
 import hashlib
@@ -1429,7 +1426,78 @@ def finance_fetch(code,full=False):
     if full:
         sources.append(('东方财富现金流量表','stock_cash_flow_sheet_by_report_em',dict(symbol=symbol)))
     else:
-        sources.append(('东方财富现金流量表（近期）','recent_financial_statement',dict(symbol=symbol…1056 tokens truncated…end(desc)
+        sources.append(('东方财富现金流量表（近期）','recent_financial_statement',dict(symbol=symbol,statement='cash')))
+    sources.append(('东方财富利润表（近期）','recent_financial_statement',dict(symbol=symbol,statement='profit')))
+    if full:
+        if hasattr(ak, 'stock_financial_abstract_ths'):
+            sources.append(('同花顺摘要','stock_financial_abstract_ths',dict(symbol=code,indicator='按报告期')))
+        else:
+            attempts.append('同花顺摘要：当前 AKShare 未提供原摘要接口')
+    if os.environ.get('TUSHARE_TOKEN'):
+        sources.extend((label,'tushare_statement',{'statement':statement}) for label,statement in [
+            ('Tushare利润表','income'),('Tushare资产负债表','balancesheet'),('Tushare现金流量表','cashflow')])
+    executor, slots = finance_workers()
+    futures = {}
+    for name, api, kwargs in sources:
+        if not slots.acquire(blocking=False):
+            attempts.append(name+'：接口繁忙，本次未发起')
+            continue
+        try:
+            future = executor.submit(finance_source, code, api, kwargs)
+        except Exception:
+            slots.release()
+            raise
+        future.add_done_callback(lambda _: slots.release())
+        futures[name] = future
+
+    _, pending = wait(futures.values(), timeout=25)
+    for name, future in futures.items():
+        if future in pending:
+            future.cancel()
+            attempts.append(name+'：超过本次等待时限')
+            continue
+        try:
+            frames.append((name,future.result()))
+            attempts.append(name+'：成功')
+        except Exception as e:
+            attempts.append(name+'：'+str(e)[:100])
+    if not frames: raise ValueError('；'.join(attempts))
+    # Keep each provider's report intact; do not mix different providers in ratios.
+    # Do not merge different disclosure versions or unknown report scopes.
+    # Prefer the latest coherent report with most core fields, not an incomplete EM frame.
+    core=['收入','归母利润','ROE','毛利率','经营现金流','负债率','净资产','合并净利润']
+    primary=[pair for pair in frames if not pair[0].startswith('Tushare') and pair[0] not in ('东方财富利润表（近期）','东方财富现金流量表（近期）')] or frames
+    name,f=max(primary,key=lambda pair:(pair[1].index.max(),sum(pd.notna(pair[1].iloc[-1].get(k)) for k in core)))
+    f=f.copy()
+    f.attrs['field_sources']={k:name+' / '+v for k,v in f.attrs.get('field_columns',{}).items()}
+    f.attrs.update(storage_status=name,attempts=attempts,stock_code=code,full=full,
+                   statement_details=finance_statement_details(frames,code))
+    return f
+
+def finance_scores(f,ordinary=False):
+    scores={}; values={}; risks=[]
+    if f.empty: return scores,values,risks
+    a=f.iloc[-1]; annual=f.loc[(f.index.month==12)&(f.index.day==31)]
+    def num(row,k):
+        v=row.get(k,np.nan); return float(v) if pd.notna(v) and np.isfinite(v) else np.nan
+    def put(k,v,s,desc):
+        if np.isfinite(v): scores[k]=s; values[k]=desc
+    def tier(v,thresholds): return next((s for t,s in thresholds if v>=t),0)
+    today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
+    fresh=(today-a.name).days <= (550 if a.name.month==12 and a.name.day==31 else 190)
+    if (today-a.name).days>190: risks.append('最新报告期较旧，请核对是否已有更新季报；年度分析单独保留')
+    r=num(a,'收入同比'); p=num(a,'归母利润'); g=num(a,'利润同比')
+    put('收入增长',r,tier(r,[(20,6),(10,5),(5,4),(0,3),(-9.999999,1)]),f'营收同比 {r:.2f}%')
+    prev=f.loc[f.index==a.name-pd.DateOffset(years=1)]
+    old=num(prev.iloc[-1],'归母利润') if not prev.empty else np.nan
+    if p<0: risks.append('本期归母净利润为负')
+    if np.isfinite(p) and np.isfinite(old):
+        if old>0 and p>0:
+            g=100*(p/old-1); points=tier(g,[(30,6),(15,5),(5,4),(0,3),(-19.999999,1)]); desc=f'归母利润同比 {g:.2f}%'
+        elif old<0 and p>0: points,desc=5,'扭亏为盈'
+        elif old<0 and p<=0:
+            g=100*(p-old)/abs(old); points=tier(g,[(50,3),(20,2),(0.00000001,1)]); desc=f'亏损改善幅度 {g:+.2f}%（正值为收窄）'
+        elif old>0 and p<0: points,desc=0,'由盈转亏'; risks.append(desc)
         elif old==0 and p>0: points,desc=3,'由盈亏平衡转为盈利'
         else: points,desc=0,'利润为零或转为亏损'
         put('利润增长',p,points,desc)

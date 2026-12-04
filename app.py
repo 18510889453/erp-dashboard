@@ -1213,6 +1213,7 @@ FIN_FIELDS.update({
     '筹资现金流': ['NETCASH_FINANCE','筹资活动产生的现金流量净额'],
 })
 FIN_STATEMENTS = {
+    '东方财富指标': ('ROE',),
     '东方财富利润表': ('收入','营业总收入','营业成本','归母利润','扣非利润','合并净利润','毛利率'),
     '东方财富资产负债表': ('总资产','总负债','负债率','净资产','流动比率','商誉'),
     '东方财富现金流量表': ('经营现金流','投资现金流','筹资现金流'),
@@ -1296,7 +1297,7 @@ def finance_statement_details(frames, code):
                 details.append({
                     '证券代码': code, '报表来源': source, '报告期': row.name,
                     '披露日期': row.get('披露日期', pd.NaT), '指标': field,
-                    '数值': value, '单位': '%' if field in ('负债率','毛利率') else '倍' if field=='流动比率' else '元',
+                    '数值': value, '单位': '%' if field in ('负债率','毛利率','ROE') else '倍' if field=='流动比率' else '元',
                     '来源字段': columns.get(field, ''),
                 })
     return details
@@ -1305,7 +1306,7 @@ def finance_statement_details(frames, code):
 def finance_card_supplements(details, code, report_date, disclosed):
     if pd.isna(disclosed):
         return {}
-    sources = {'经营现金流': '东方财富现金流量表', '负债率': '东方财富资产负债表'}
+    sources = {'经营现金流': '东方财富现金流量表', '负债率': '东方财富资产负债表', 'ROE': '东方财富指标'}
     return {
         item['指标']: item
         for item in details
@@ -1330,6 +1331,9 @@ def finance_source(code, api, kwargs):
         actual = raw['SECURITY_CODE'].astype(str).str.strip().str.removesuffix('.0').str.zfill(6)
         if not actual.eq(code).all():
             raise ValueError('数据源返回证券代码与查询不一致')
+    if api == 'stock_financial_analysis_indicator_em' and 'SECUCODE' in raw:
+        if not raw['SECUCODE'].astype(str).str.upper().eq(kwargs['symbol']).all():
+            raise ValueError('数据源返回证券市场与查询不一致')
     return finance_normalize(raw)
 
 
@@ -1337,7 +1341,8 @@ def finance_source(code, api, kwargs):
 def finance_fetch(code,full=False):
     symbol=('SH' if code.startswith('6') else 'BJ' if code.startswith(('4','8','92')) else 'SZ')+code
     attempts=[]; frames=[]
-    sources=[('东方财富指标','stock_financial_analysis_indicator_em',dict(symbol=symbol,indicator='按报告期')),('新浪指标','stock_financial_analysis_indicator',dict(symbol=code,start_year=str(pd.Timestamp.now().year-11)))]
+    indicator_symbol=f'{code}.{symbol[:2]}'
+    sources=[('东方财富指标','stock_financial_analysis_indicator_em',dict(symbol=indicator_symbol,indicator='按报告期')),('新浪指标','stock_financial_analysis_indicator',dict(symbol=code,start_year=str(pd.Timestamp.now().year-11)))]
     sources += [('东方财富利润表','stock_profit_sheet_by_report_em',dict(symbol=symbol)),('东方财富资产负债表','stock_balance_sheet_by_report_em',dict(symbol=symbol)),('东方财富现金流量表','stock_cash_flow_sheet_by_report_em',dict(symbol=symbol))]
     if full:
         if hasattr(ak, 'stock_financial_abstract_ths'):
@@ -2138,7 +2143,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.12')
+st.markdown('### 股债性价比 ✨ V7.1.13')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

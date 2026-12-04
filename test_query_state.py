@@ -18,7 +18,13 @@ def stub_series(close):
         'erp': 8., 'rank': 70., 'z': 0., 'mean': 8., 'std': 1.,
         'prior_count': range(320)}, index=dates)
 
-def stock(code, adjust='', deep=False):
+def bond():
+    return None
+
+def stock_names():
+    return {'600519':'贵州茅台', '600036':'招商银行', '603773':'沃格光电'}, 3
+
+def stock(code, adjust='', deep=False, _shared_bond=None):
     if code in ('999999', '000000'):
         raise RuntimeError('该测试证券无可用数据')
     x = stub_series({'600519':1400., '600036':42., '603773':56.}[code])

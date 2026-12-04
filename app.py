@@ -104,16 +104,15 @@ def active_export_frame(active, identity, request_id):
     return frame if actual == expected else None
 
 
+@st.fragment
 def export_buttons(frame, filename, include_index=False, percent_points=None, ratios=(), identity=None, request_id=None):
     active = st.session_state.get('active_query_v715')
     if identity is None or active_export_frame(active, identity, request_id) is None:
         st.warning('当前页面尚未接入请求校验，CSV / Excel 暂不可下载。')
         return
 
-    csv_column, excel_column = st.columns(2)
-    csv_clicked = csv_column.button('下载 CSV', key=f'csv_{request_id}')
-    excel_clicked = excel_column.button('下载 Excel', key=f'excel_{request_id}')
-    if not (csv_clicked or excel_clicked):
+    format_requested = export_format(request_id)
+    if format_requested is None:
         return
 
     current = st.session_state.get('active_query_v715')
@@ -134,7 +133,23 @@ def export_buttons(frame, filename, include_index=False, percent_points=None, ra
     }
     for label, value in reversed(list(metadata.items())):
         data.insert(0, label, value)
+    export_file(data, filename, request_id, format_requested, percent_points or (), ratios)
+
+
+def export_format(request_id):
+    csv_column, excel_column = st.columns(2)
+    csv_clicked = csv_column.button('下载 CSV', key=f'csv_{request_id}')
+    excel_clicked = excel_column.button('下载 Excel', key=f'excel_{request_id}')
     if csv_clicked:
+        return 'csv'
+    if excel_clicked:
+        return 'xlsx'
+    return None
+
+
+def export_file(data, filename, request_id, format_requested, percent_points=(), ratios=()):
+    if format_requested == 'csv':
+        data = data.copy()
         for column in data.select_dtypes(include=['object', 'string']).columns:
             data[column] = data[column].map(
                 lambda value: "'" + value if isinstance(value, str)
@@ -143,7 +158,7 @@ def export_buttons(frame, filename, include_index=False, percent_points=None, ra
         content = data.to_csv(index=False).encode('utf-8-sig')
         extension, mime = 'csv', 'text/csv'
     else:
-        content = excel_bytes(data, percent_points=percent_points or (), ratios=ratios)
+        content = excel_bytes(data, percent_points=percent_points, ratios=ratios)
         extension = 'xlsx'
         mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
     deliver_export(content, f'{filename}_{request_id[:8]}.{extension}', mime)
@@ -1976,7 +1991,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.7')
+st.markdown('### 股债性价比 ✨ V7.1.8')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')
@@ -2369,6 +2384,26 @@ def stock_query_controls():
     return code, adjust, deep, signature
 
 
+def invalidate_batch():
+    st.session_state.pop('batch_result', None)
+    clear_result_on_next_render()
+
+
+@st.fragment
+def batch_export(table, pool, batch_id):
+    format_requested = export_format(batch_id)
+    if format_requested is None:
+        return
+    saved = st.session_state.get('batch_result')
+    if (saved is None or saved[0] != pool or saved[5] != batch_id
+            or sorted(table['代码']) != sorted(pool)):
+        st.warning('批次已经切换，请重新查询后下载。')
+        return
+    data = table.copy()
+    data.insert(0, '批次编号', batch_id)
+    export_file(data, 'pool', batch_id, format_requested, ('ERP', '历史ERP', '历史分位'))
+
+
 def main(stock_controls):
     try:
         if mode=='大盘':
@@ -2405,13 +2440,17 @@ def main(stock_controls):
                     if st.button('＋ 加入批量清单',key='batch_add_names',disabled=not selected):
                         merged=list(dict.fromkeys(codes(st.session_state.get('batch_code_text',''))+selected))
                         if len(merged)>20: st.warning('每批最多20只，请减少选择。')
-                        else: st.session_state['batch_code_text']='\n'.join(merged)
+                        else:
+                            invalidate_batch()
+                            st.session_state['batch_code_text']='\n'.join(merged)
                 else: st.info('未找到匹配股票。')
-            text=st.text_area('粘贴股票代码（每批最多20只）',key='batch_code_text'); file=st.file_uploader('或上传 CSV、TXT、XLSX',type=['csv','txt','xlsx'])
+            text=st.text_area('粘贴股票代码（每批最多20只）',key='batch_code_text',on_change=invalidate_batch); file=st.file_uploader('或上传 CSV、TXT、XLSX',type=['csv','txt','xlsx'],on_change=invalidate_batch)
             if file: text+='\n'+(pd.read_excel(file,dtype=str,header=None).fillna('').to_csv(index=False,header=False) if file.name.endswith('.xlsx') else file.getvalue().decode('utf-8-sig'))
             pool=codes(text)
             if len(pool)>20: st.warning('请分批导入'); return
-            if st.button('🔍 开始查询') and pool:
+            if st.button('🔍 开始查询',key='start_batch_query') and pool:
+                st.session_state.pop('batch_result', None)
+                batch_id=uuid.uuid4().hex
                 started=time.monotonic()
                 progress=st.progress(0,text='准备查询：获取共享国债数据')
                 shared=bond()
@@ -2424,8 +2463,10 @@ def main(stock_controls):
                     tick=time.monotonic()
                     try:
                         x=stock(code,_shared_bond=shared)
+                        if x.attrs.get('stock_code') != code or x.attrs.get('adjust') != '不复权':
+                            raise ValueError('数据身份或价格口径不一致')
                         a=x.dropna(subset=['erp']).iloc[-1]
-                        return {'代码':code,'日期':str(date_label(a.name)),'行情日':date_label(x.close.last_valid_index()),'ERP日':date_label(a.name),'间隔自然日':(x.close.last_valid_index()-a.name).days,'ERP':a.erp if a.name==x.close.last_valid_index() else np.nan,'历史ERP':a.erp,'历史分位':a['rank'] if a.name==x.close.last_valid_index() else np.nan,'状态':('过期ERP（负PE或缺同日数据）' if a.name!=x.close.last_valid_index() else quality_status(x)),'耗时(秒)':round(time.monotonic()-tick,2),'行情来源':x.attrs.get('price_source',''),'估值来源':x.attrs.get('valuation_source','')},x
+                        return {'代码':code,'日期':str(date_label(a.name)),'行情日':date_label(x.close.last_valid_index()),'ERP日':date_label(a.name),'间隔自然日':(x.close.last_valid_index()-a.name).days,'ERP':a.erp if a.name==x.close.last_valid_index() else np.nan,'历史ERP':a.erp,'历史分位':a['rank'] if a.name==x.close.last_valid_index() else np.nan,'状态':('过期ERP（负PE或缺同日数据）' if a.name!=x.close.last_valid_index() else quality_status(x)),'耗时(秒)':round(time.monotonic()-tick,2),'行情来源':x.attrs.get('price_source',''),'估值来源':x.attrs.get('valuation_source',''),'国债来源':x.attrs.get('bond_source',''),'最新收盘价':x.close.dropna().iloc[-1]},x
                     except Exception as e:
                         return {'代码':code,'状态':str(e)[:150],'耗时(秒)':round(time.monotonic()-tick,2)},None
                 with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -2437,10 +2478,12 @@ def main(stock_controls):
                         progress.progress(len(rows)/len(pool),text=f'已完成 {len(rows)}/{len(pool)}（{len(rows)/len(pool):.0%}）：{futures[future]}')
                         output.dataframe(pd.DataFrame(rows))
                 output.empty()
-                st.session_state['batch_result']=(pool,pd.DataFrame(rows),histories,time.monotonic()-started,workers)
+                progress.empty()
+                st.session_state['batch_result']=(pool,pd.DataFrame(rows),histories,time.monotonic()-started,workers,batch_id)
             saved=st.session_state.get('batch_result')
-            if saved is not None and saved[0]==pool:
+            if saved is not None and len(saved)==6 and saved[0]==pool:
                 table=saved[1]
+                st.caption(f'批次编号：{saved[5]}｜价格口径：不复权')
                 st.caption(f'行情历史返回：{len(saved[2])}｜当前ERP：{int(table["ERP"].notna().sum()) if "ERP" in table else 0}｜历史ERP过期：{int(table["状态"].astype(str).str.startswith("过期ERP").sum())}｜未返回历史：{len(pool)-len(saved[2])}')
                 order=st.selectbox('排序',['原完成顺序','ERP','历史分位'])
                 if order in table.columns: table=table.sort_values(order,ascending=False,na_position='last')
@@ -2455,9 +2498,7 @@ def main(stock_controls):
                 for col in ['ERP','历史ERP','历史分位']:
                     if col in display: display[col]=display[col].map(lambda v:f'{v:.2f}%' if pd.notna(v) else '—')
                 event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='batch_table_'+order+'_'+','.join(pool))
-                export_table=table.copy()
-                export_table.insert(0,'批次编号',hashlib.sha256(str((saved[0],saved[3],saved[1].to_json())).encode()).hexdigest()[:16])
-                export_buttons(export_table,'pool')
+                batch_export(table,pool,saved[5])
                 if histories:
                     if st.button('★ 收藏全部查询成功的股票',key='batch_favorite_all'):
                         change_favorites(add=list(histories)); st.rerun()

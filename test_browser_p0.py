@@ -215,3 +215,49 @@ def test_download_matches_active_request(browser_app, embedded):
             assert market_data.iloc[-1]["close"] == 3600.
             assert market_data.iloc[-1]["erp"] == 8.
         browser.close()
+
+
+def test_batch_export_uses_current_batch(browser_app):
+    import pandas as pd
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as playwright:
+        binary = os.getenv("ERP_CHROMIUM_EXECUTABLE")
+        options = {"executable_path": binary, "args": ["--no-sandbox"]} if binary else {}
+        browser = playwright.chromium.launch(**options)
+        page = browser.new_page(accept_downloads=True)
+        page.goto(browser_app)
+        page.get_by_role("button", name="😋 股票选择 ▾").click()
+        page.get_by_role("button", name="🐰 批量导入").click()
+        field = page.get_by_role("textbox", name="粘贴股票代码（每批最多20只）")
+        start = page.get_by_role("button", name="🔍 开始查询")
+        caption = page.get_by_text("批次编号：", exact=False)
+        save = page.get_by_role("button", name="保存文件", exact=True)
+
+        def edit(value):
+            field.fill(value)
+            field.press("Tab")
+            expect(caption).to_have_count(0)
+
+        edit("600519\n600036")
+        start.click()
+        expect(caption).to_be_visible()
+        first = caption.inner_text().split("：")[1].split("｜")[0]
+        for label, reader in (("CSV", pd.read_csv), ("Excel", pd.read_excel)):
+            page.get_by_role("button", name=f"下载 {label}", exact=True).click()
+            with page.expect_download() as download:
+                save.click()
+            result = reader(download.value.path(), dtype={"代码": str})
+            assert set(result["批次编号"]) == {first}
+            assert set(result["代码"]) == {"600519", "600036"}
+            assert dict(zip(result["代码"], result["最新收盘价"])) == {"600519": 1400., "600036": 42.}
+
+        page.get_by_role("button", name="下载 CSV", exact=True).click()
+        expect(save).to_be_enabled()
+        edit("603773")
+        expect(save).to_have_count(0)
+        expect(page.get_by_role("button", name="下载 CSV", exact=True)).to_have_count(0)
+        start.click()
+        expect(caption).to_be_visible()
+        assert first not in caption.inner_text()
+        browser.close()

@@ -154,22 +154,32 @@ def deliver_export(content, filename, mime):
 
     delivery = st.components.v2.component(
         'erp_verified_export',
-        html='<span aria-live="polite"></span>',
+        html='<button type="button">保存文件</button> <span role="status"></span>',
         js="""
 export default function({data, parentElement}) {
   const status = parentElement.querySelector('span');
-  if (status.dataset.delivered) return;
-  status.dataset.delivered = 'true';
-  const bytes = Uint8Array.from(atob(data.content), byte => byte.charCodeAt(0));
-  const url = URL.createObjectURL(new Blob([bytes], {type: data.mime}));
-  const link = document.createElement('a');
-  link.href = url;
-  link.download = data.filename;
-  status.appendChild(link);
-  link.click();
-  link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
-  status.textContent = '已发起浏览器下载';
+  const button = parentElement.querySelector('button');
+  const disable = () => { button.disabled = true; };
+  const timer = setTimeout(() => {
+    disable();
+    status.textContent = '已过期，请重新发起下载';
+  }, 30000);
+  button.onclick = () => {
+    if (button.disabled || parentElement.host.closest('[data-stale="true"]')) return;
+    disable();
+    clearTimeout(timer);
+    const bytes = Uint8Array.from(atob(data.content), byte => byte.charCodeAt(0));
+    const url = URL.createObjectURL(new Blob([bytes], {type: data.mime}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = data.filename;
+    button.after(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    status.textContent = '已发起浏览器下载';
+  };
+  return () => { clearTimeout(timer); disable(); button.onclick = null; };
 }
 """,
     )

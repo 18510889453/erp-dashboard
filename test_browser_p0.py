@@ -163,8 +163,9 @@ def test_download_matches_active_request(browser_app):
         page.get_by_text("导出数据", exact=True).click()
 
         for label, reader in (("CSV", pd.read_csv), ("Excel", pd.read_excel)):
+            page.get_by_role("button", name=f"下载 {label}", exact=True).click()
             with page.expect_download() as download:
-                page.get_by_role("button", name=f"下载 {label}", exact=True).click()
+                page.get_by_role("button", name="保存文件", exact=True).click()
             data = reader(download.value.path())
             assert set(data["请求编号"]) == {request_id}
             assert set(data["数据集"]) == {"stock:600519"}
@@ -183,8 +184,9 @@ def test_download_matches_active_request(browser_app):
         expect(market).to_be_visible()
         market_request = market.inner_text().split("请求编号：")[1].split("｜")[0]
         page.get_by_text("导出数据", exact=True).click()
+        page.get_by_role("button", name="下载 CSV", exact=True).click()
         with page.expect_download() as download:
-            page.get_by_role("button", name="下载 CSV", exact=True).click()
+            page.get_by_role("button", name="保存文件", exact=True).click()
         market_data = pd.read_csv(download.value.path())
         assert set(market_data["数据集"]) == {"market:000985"}
         assert set(market_data["请求编号"]) == {market_request}

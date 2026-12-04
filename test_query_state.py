@@ -302,7 +302,7 @@ def test_finance_deadline_returns_completed_statements():
         def submit(self, fetch, code, api, kwargs):
             if api == "stock_financial_analysis_indicator_em":
                 assert kwargs == {"symbol": "603773.SH", "indicator": "按报告期"}
-            if api.endswith("cash_flow_sheet_by_report_em"):
+            if api == "recent_financial_statement" and kwargs.get("statement") == "cash":
                 future=Future()
                 future.set_result(frame)
                 return future
@@ -323,7 +323,7 @@ def test_finance_deadline_returns_completed_statements():
     exec(compile(ast.Module(body=[source], type_ignores=[]), "finance_fetch", "exec"), namespace)
     result=namespace["finance_fetch"]("603773")
     assert result.iloc[-1]["经营现金流"] == -5
-    assert result.attrs["storage_status"] == "东方财富现金流量表"
+    assert result.attrs["storage_status"] == "东方财富现金流量表（近期）"
     assert sum("超过本次等待时限" in item for item in result.attrs["attempts"]) == 5
     assert slots.acquire(blocking=False)
     assert not slots.acquire(blocking=False)
@@ -331,12 +331,13 @@ def test_finance_deadline_returns_completed_statements():
     assert slots.acquire(blocking=False)
 
 
-def test_recent_profit_statement_limits_dates_and_rejects_identity_mismatch():
+@pytest.mark.parametrize(("statement", "prefix"), [("profit", "lrb"), ("cash", "xjllb")])
+def test_recent_financial_statement_limits_dates_and_rejects_identity_mismatch(statement, prefix):
     import re
 
     nodes = [node for node in ast.parse(SOURCE).body
              if isinstance(node, ast.FunctionDef)
-             and node.name in {"recent_profit_statement", "finance_source"}]
+             and node.name in {"recent_financial_statement", "finance_source"}]
     requested = []
     report_days = ["2026-09-30", "2026-06-30", "2026-03-31",
                    "2025-12-31", "2025-09-30", "2025-06-30"]
@@ -346,8 +347,9 @@ def test_recent_profit_statement_limits_dates_and_rejects_identity_mismatch():
         if url.endswith("/Index"):
             assert params["code"] == "sh600519"
             return '<input id="hidctype" value="4">'
-        if url.endswith("/lrbDateAjaxNew"):
+        if url.endswith(f"/{prefix}DateAjaxNew"):
             return {"data": [{"REPORT_DATE": day} for day in reversed(report_days)]}
+        assert url.endswith(f"/{prefix}AjaxNew")
         requested.append(params)
         return {"data": [row.copy()]}
 
@@ -355,12 +357,12 @@ def test_recent_profit_statement_limits_dates_and_rejects_identity_mismatch():
                  "finance_normalize": lambda frame: frame}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "finance_source", "exec"), namespace)
     fetch = namespace["finance_source"]
-    assert not fetch("600519", "recent_profit_statement", {"symbol": "SH600519"}).empty
+    assert not fetch("600519", "recent_financial_statement", {"symbol": "SH600519", "statement": statement}).empty
     assert requested[0]["dates"].split(",") == report_days[:5]
     assert requested[0]["reportType"] == "1"
     row["SECURITY_CODE"] = "603773"
     with pytest.raises(ValueError, match="证券代码"):
-        fetch("600519", "recent_profit_statement", {"symbol": "SH600519"})
+        fetch("600519", "recent_financial_statement", {"symbol": "SH600519", "statement": statement})
     row.update(SECURITY_CODE="600519", REPORT_DATE=report_days[-1])
     with pytest.raises(ValueError, match="报告期"):
-        fetch("600519", "recent_profit_statement", {"symbol": "SH600519"})
+        fetch("600519", "recent_financial_statement", {"symbol": "SH600519", "statement": statement})

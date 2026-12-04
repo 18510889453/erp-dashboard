@@ -223,3 +223,38 @@ def test_finance_normalization_preserves_scope_units_and_latest_disclosure():
     assert previous["经营现金流"] == 0
     assert frame.attrs["field_columns"]["收入"] == "营业收入(万元)"
     assert "同表计算" in frame.attrs["field_columns"]["毛利率"]
+
+
+def test_finance_statement_details_keep_period_and_source():
+    import numpy as np
+
+    start = SOURCE.index("FIN_FIELDS=")
+    end = SOURCE.index("@st.cache_data", start)
+    namespace = {"pd": pd, "np": np}
+    exec(compile(SOURCE[start:end], "finance_statement_details", "exec"), namespace)
+    normalize = namespace["finance_normalize"]
+    cash = normalize(pd.DataFrame({
+        "REPORT_DATE": ["2026-09-30"],
+        "NOTICE_DATE": ["2026-10-30"],
+        "NETCASH_OPERATE": ["33,775,042.65"],
+        "NETCASH_INVEST": ["−456,411,706.61"],
+    }))
+    balance = normalize(pd.DataFrame({
+        "REPORT_DATE": ["2026-06-30"],
+        "TOTAL_ASSETS": [100],
+        "TOTAL_LIABILITIES": [74],
+    }))
+    details = namespace["finance_statement_details"]([
+        ("东方财富资产负债表", balance), ("东方财富现金流量表", cash)
+    ], "603773")
+    rows = {entry["指标"]: entry for entry in details}
+    assert rows["经营现金流"]["证券代码"] == "603773"
+    assert rows["经营现金流"]["报告期"] == pd.Timestamp("2026-09-30")
+    assert rows["经营现金流"]["披露日期"] == pd.Timestamp("2026-10-30")
+    assert rows["经营现金流"]["数值"] == 33_775_042.65
+    assert rows["投资现金流"]["数值"] == -456_411_706.61
+    assert rows["负债率"]["报告期"] == pd.Timestamp("2026-06-30")
+    assert pd.isna(rows["负债率"]["披露日期"])
+    assert rows["负债率"]["数值"] == 74
+    assert rows["负债率"]["报表来源"] == "东方财富资产负债表"
+    assert "ROE" not in rows

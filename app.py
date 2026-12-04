@@ -1208,6 +1208,17 @@ FIN_FIELDS['收入同比']=['OPERATE_INCOME_YOY','营业收入同比增长率(%)
 FIN_FIELDS['归母利润'] += ['归属于母公司股东的净利润(元)','归属于母公司股东的净利润(万元)']
 FIN_FIELDS['经营现金流'] += ['NET_CASH_OPERATE','经营活动产生的现金流量净额(亿元)']
 FIN_FIELDS.update({'总资产':['TOTAL_ASSETS','资产总计'],'总负债':['TOTAL_LIABILITIES','负债合计'],'营业成本':['OPERATE_COST','营业成本']})
+FIN_FIELDS.update({
+    '投资现金流': ['NETCASH_INVEST','投资活动产生的现金流量净额'],
+    '筹资现金流': ['NETCASH_FINANCE','筹资活动产生的现金流量净额'],
+})
+FIN_STATEMENTS = {
+    '东方财富利润表': ('收入','营业总收入','营业成本','归母利润','扣非利润','合并净利润','毛利率'),
+    '东方财富资产负债表': ('总资产','总负债','负债率','净资产','流动比率','商誉'),
+    '东方财富现金流量表': ('经营现金流','投资现金流','筹资现金流'),
+}
+
+
 def finance_number(series, field, column):
     text = (series.astype(str).str.replace(',', '', regex=False).str.strip()
             .str.replace('−', '-', regex=False)
@@ -1269,6 +1280,26 @@ def finance_normalize(raw):
     return out
 
 
+def finance_statement_details(frames, code):
+    details = []
+    for source, frame in frames:
+        fields = FIN_STATEMENTS.get(source)
+        if fields is None:
+            continue
+        row = frame.iloc[-1]
+        columns = frame.attrs.get('field_columns', {})
+        for field in fields:
+            value = row.get(field)
+            if pd.notna(value):
+                details.append({
+                    '证券代码': code, '报表来源': source, '报告期': row.name,
+                    '披露日期': row.get('披露日期', pd.NaT), '指标': field,
+                    '数值': value, '单位': '%' if field in ('负债率','毛利率') else '倍' if field=='流动比率' else '元',
+                    '来源字段': columns.get(field, ''),
+                })
+    return details
+
+
 @st.cache_data(ttl=86400,show_spinner=False)
 def finance_fetch(code,full=False):
     symbol=('SH' if code.startswith('6') else 'BJ' if code.startswith(('4','8','92')) else 'SZ')+code
@@ -1281,7 +1312,13 @@ def finance_fetch(code,full=False):
             if all(k in f and pd.notna(f.iloc[-1].get(k)) for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率','净资产','合并净利润']) and (pd.Timestamp.now().normalize()-f.index[-1]).days<=190: break
         # Cached function must not mutate external Streamlit elements.
         try:
-            f=finance_normalize(getattr(ak,api)(**kw)); frames.append((name,f)); attempts.append(name+'：成功')
+            raw=getattr(ak,api)(**kw)
+            if 'SECURITY_CODE' in raw:
+                codes_found=raw['SECURITY_CODE'].astype(str).str.strip().str.removesuffix('.0').str.zfill(6)
+                if not codes_found.eq(code).all():
+                    raise ValueError('数据源返回证券代码与查询不一致')
+            f=finance_normalize(raw)
+            frames.append((name,f)); attempts.append(name+'：成功')
         except Exception as e: attempts.append(name+'：'+str(e)[:100])
     if not frames: raise ValueError('；'.join(attempts))
     # Keep each provider's report intact; do not mix different providers in ratios.
@@ -1291,7 +1328,9 @@ def finance_fetch(code,full=False):
     name,f=max(frames,key=lambda pair:(pair[1].index.max(),sum(pd.notna(pair[1].iloc[-1].get(k)) for k in core)))
     f=f.copy()
     f.attrs['field_sources']={k:name+' / '+v for k,v in f.attrs.get('field_columns',{}).items()}
-    f.attrs.update(storage_status=name,attempts=attempts,stock_code=code,full=full); return f
+    f.attrs.update(storage_status=name,attempts=attempts,stock_code=code,full=full,
+                   statement_details=finance_statement_details(frames,code))
+    return f
 
 def finance_scores(f,ordinary=False):
     scores={}; values={}; risks=[]
@@ -1369,6 +1408,11 @@ def finance_panel(code):
     st.caption('披露日期：'+(date_label(a['披露日期']) if pd.notna(a.get('披露日期')) else '未取得；不可用于历史评分回测'))
     for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率']:
         v=a.get(k,np.nan); st.metric(('年度ROE' if a.name.month==12 and a.name.day==31 else '报告期累计ROE') if k=='ROE' else k,('暂无数据' if pd.isna(v) else f'{v:.2f}%' if k in ['ROE','毛利率','负债率'] else f'{v/1e8:.2f}亿元'))
+    statement_details=f.attrs.get('statement_details')
+    if statement_details:
+        with st.expander('分别查看利润表、资产负债表和现金流量表'):
+            st.caption('各表按自己的报告期、披露日期和来源显示。补充字段不参与跨报表评分。')
+            st.dataframe(pd.DataFrame(statement_details),hide_index=True)
     annual=f.loc[(f.index.month==12)&(f.index.day==31)]
     options=[k for k in ['收入','归母利润','ROE','毛利率','经营现金流','负债率'] if k in annual and annual[k].notna().any()]
     if options:
@@ -2032,7 +2076,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.9')
+st.markdown('### 股债性价比 ✨ V7.1.10')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

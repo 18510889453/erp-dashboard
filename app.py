@@ -2217,18 +2217,20 @@ def query_result(identity, adjust, deep, fetch):
         try:
             frame = with_progress(fetch)
             current = st.session_state.get('active_query_v715')
-            if request_matches(current, active) and current['status'] == 'loading':
-                st.session_state['active_query_v715'] = request_accept(current, active, frame)
+            if not request_matches(current, active) or current['status'] != 'loading':
+                return None
+            st.session_state['active_query_v715'] = request_accept(current, active, frame)
         except Exception as exc:
             current = st.session_state.get('active_query_v715')
-            if request_matches(current, active) and current['status'] == 'loading':
-                st.session_state['active_query_v715'] = dict(
-                    active, status='error', frame=None
-                )
-                logging.getLogger(__name__).warning(
-                    'Query failed: identity=%s request=%s error=%s',
-                    identity, active['id'], exc,
-                )
+            if not request_matches(current, active) or current['status'] != 'loading':
+                return None
+            st.session_state['active_query_v715'] = dict(
+                active, status='error', frame=None
+            )
+            logging.getLogger(__name__).warning(
+                'Query failed: identity=%s request=%s error=%s',
+                identity, active['id'], exc,
+            )
         # Discard progress and any partially rendered page before showing the terminal state.
         clear_result_on_next_render()
         st.rerun()

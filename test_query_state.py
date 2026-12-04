@@ -134,9 +134,6 @@ def test_old_responses_cannot_replace_ready_or_new_requests():
     functions = {"request_new", "request_matches", "request_accept", "query_result"}
     nodes = [n for n in ast.parse(SOURCE).body if isinstance(n, ast.FunctionDef) and n.name in functions]
 
-    class Rerun(Exception):
-        pass
-
     class Stub:
         session_state = {}
 
@@ -144,11 +141,14 @@ def test_old_responses_cannot_replace_ready_or_new_requests():
             pass
 
         def rerun(self):
-            raise Rerun
+            pytest.fail("An obsolete response must not rerun the active page")
 
     stub = Stub()
+    def clear():
+        pytest.fail("An obsolete response must not clear the active result")
+
     namespace = {"uuid": uuid, "st": stub, "with_progress": lambda fetch: fetch(),
-                 "clear_result_on_next_render": lambda: None}
+                 "clear_result_on_next_render": clear}
     exec(compile(ast.Module(body=nodes, type_ignores=[]), "app.py", "exec"), namespace)
     new = namespace["request_new"]
     run = namespace["query_result"]
@@ -157,16 +157,20 @@ def test_old_responses_cannot_replace_ready_or_new_requests():
     key = "active_query_v715"
     frame = pd.DataFrame({"close": [56.]})
     frame.attrs.update(stock_code="603773", adjust="不复权")
-    ready = namespace["request_accept"](old, old, frame)
-    for replacement, fail in ((newer, False), (newer, True), (ready, True)):
-        stub.session_state[key] = old
+    fresh_frame = pd.DataFrame({"close": [1500.]})
+    fresh_frame.attrs.update(stock_code="600519", adjust="不复权")
+    ready = namespace["request_accept"](newer, newer, fresh_frame)
+    failed = dict(newer, status="error")
+    for replacement in (None, newer, ready, failed):
+        for fail in (False, True):
+            stub.session_state[key] = old
 
-        def fetch():
-            stub.session_state[key] = replacement
-            if fail:
-                raise RuntimeError("late error")
-            return frame
+            def fetch():
+                stub.session_state[key] = replacement
+                if fail:
+                    raise RuntimeError("late error")
+                return frame
 
-        with pytest.raises(Rerun):
-            run(old["identity"], old["adjust"], old["deep"], fetch)
-        assert stub.session_state[key] is replacement
+            assert run(old["identity"], old["adjust"], old["deep"], fetch) is None
+            assert stub.session_state[key] is replacement
+    assert ready["frame"].iloc[0]["close"] == 1500.

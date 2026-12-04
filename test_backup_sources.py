@@ -40,3 +40,42 @@ def test_baostock_rejects_adjusted_data(monkeypatch):
     monkeypatch.setattr(sources.subprocess, "run", lambda *args, **kwargs: Process())
     with pytest.raises(ValueError, match="复权口径"):
         sources.baostock_daily("600519", "2026-11-01", "2026-11-30")
+
+
+def test_ricequant_rejects_wrong_etf(monkeypatch):
+    frame = pd.DataFrame({"order_book_id": ["588080.XSHG"],
+                          "date": ["2026-12-03T00:00:00"], "close": [1.2]})
+    monkeypatch.setattr(sources, "sdk_query", lambda *args: frame)
+    with pytest.raises(ValueError, match="身份不符"):
+        sources.ricequant_etf_daily("588170", "20261201", "20261204")
+
+
+def test_joinquant_rejects_future_disclosure(monkeypatch):
+    frame = pd.DataFrame({"code": ["600519.XSHG"], "pubDate": ["2026-10-31"],
+                          "statDate": ["2026-09-30"], "operating_revenue": [12],
+                          "net_profit": [-1]})
+    monkeypatch.setattr(sources, "sdk_query", lambda *args: frame)
+    with pytest.raises(ValueError, match="核验时点"):
+        sources.joinquant_income_at("600519", "2026-10-30")
+    report = sources.joinquant_income_at("600519", "2026-10-31")
+    assert report["单季合并净利润（元）"].tolist() == [-1]
+
+
+def test_chinamoney_keeps_ten_year_maturity_rate(monkeypatch):
+    from datetime import date
+
+    class Response:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"data": {"pageTotal": 1}, "records": [
+                {"newDateValueCN": "2026-12-03", "yearTermStr": "10.00",
+                 "maturityYieldStr": "1.56", "currentYieldStr": "1.60"},
+                {"newDateValueCN": "2026-12-03", "yearTermStr": "7.00",
+                 "maturityYieldStr": "1.40"},
+            ]}
+
+    monkeypatch.setattr(sources.requests, "get", lambda *args, **kwargs: Response())
+    result = sources.chinamoney_10y(date(2026, 12, 1), date(2026, 12, 4))
+    assert result["中国货币网到期收益率（%）"].tolist() == [1.56]

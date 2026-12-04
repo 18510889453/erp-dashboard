@@ -474,21 +474,28 @@ def data_health_page():
     else: st.info('尚无请求记录，请先查询大盘或个股。')
 
     with st.expander('备用接口与国债核验'):
-        for provider, key in [('Tushare','TUSHARE_TOKEN'),('理杏仁','LIXINGER_TOKEN')]:
-            st.caption(provider+'：'+('已配置，权限以实际查询为准' if os.environ.get(key) else '未配置'))
+        credentials = {'Tushare': ('TUSHARE_TOKEN',), '理杏仁': ('LIXINGER_TOKEN',),
+                       '米筐': ('RQDATA_USERNAME','RQDATA_PASSWORD'),
+                       '聚宽': ('JQDATA_USERNAME','JQDATA_PASSWORD')}
+        for provider, keys in credentials.items():
+            configured = all(os.environ.get(key) for key in keys)
+            st.caption(provider+'：'+('已配置，权限以实际查询为准' if configured else '未配置'))
         st.caption('BaoStock：沪深股票不复权日线备用。')
-        if st.button('对照中债10年期国债（最近14天）'):
+        benchmark = st.selectbox('10年期国债对照曲线', ['中债','中国货币网'])
+        if st.button('获取最近14天同日对照'):
             try:
                 end=pd.Timestamp.now(tz='Asia/Shanghai').date()
-                reference=backups.chinabond_10y(end-timedelta(days=14),end)
+                fetch = backups.chinabond_10y if benchmark=='中债' else backups.chinamoney_10y
+                reference=fetch(end-timedelta(days=14),end)
+                field=benchmark+'到期收益率（%）'
                 current=bond()[['date','bond']].rename(columns={'bond':'系统收益率（%）'})
                 comparison=current.merge(reference,on='date',validate='one_to_one')
-                comparison['差值（基点）']=(100*(comparison['系统收益率（%）']-comparison['中债到期收益率（%）'])).round(2)
+                comparison['差值（基点）']=(100*(comparison['系统收益率（%）']-comparison[field])).round(2)
                 if comparison.empty: st.info('最近14天无可比的同日记录。')
                 else: st.dataframe(comparison,hide_index=True)
                 st.caption('对照结果仅用于核验。底层曲线口径可能不同。')
             except Exception:
-                st.warning('中债对照暂不可用，请稍后重试。')
+                st.warning(benchmark+'对照暂不可用。')
 
 # V6.4: durable-on-disk snapshots, isolated by instrument and adjustment.
 import sqlite3
@@ -1151,6 +1158,9 @@ def security_history(kind,code):
         sources=[('新浪原始API',lambda:direct_sina(symbol)),('新浪指数日线',lambda:clean(ak.index_zh_daily_sina(symbol=symbol),mapping)),('腾讯指数日线',lambda:clean(ak.index_zh_daily_tx(symbol=symbol,start_date=START,end_date=end),mapping)),('腾讯原始API',lambda:direct_qq_price(symbol,''))]
     if kind=='etf' and os.environ.get('TUSHARE_TOKEN'):
         sources.append(('Tushare ETF日线',lambda:clean(backups.etf_daily(code,START,end),{'trade_date':'date','close':'close'})))
+    if kind=='etf' and code in {'512880','588170','588080'} and all(
+            os.environ.get(key) for key in ('RQDATA_USERNAME','RQDATA_PASSWORD')):
+        sources.append(('米筐 ETF 不复权日线',lambda:clean(backups.ricequant_etf_daily(code,START,end),mapping)))
     def fetch():
         errors=[]; stale=[]
         for i,(label,fn) in enumerate(sources):
@@ -2231,7 +2241,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.17')
+st.markdown('### 股债性价比 ✨ V7.1.18')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')
@@ -2286,6 +2296,20 @@ def research_page(years):
             if code not in names: st.caption('名称库未收录该代码，请确认代码有效。')
         st.caption('当前回测股票：'+label(code))
         favorite_button(code,'bt_favorite_'+code)
+
+        with st.expander('聚宽历史财报核验'):
+            st.caption('查指定日期收盘后可见的单季利润表。核验结果独立显示。')
+            configured = all(os.environ.get(key) for key in ('JQDATA_USERNAME','JQDATA_PASSWORD'))
+            if not configured:
+                st.info('聚宽账号尚未配置。')
+            else:
+                today=pd.Timestamp.now(tz='Asia/Shanghai').date()
+                as_of=st.date_input('核验日期',value=today-timedelta(days=1),max_value=today-timedelta(days=1))
+                if st.button('查询该日可见财报',key='bt_jq_income'):
+                    try:
+                        st.dataframe(backups.joinquant_income_at(code,as_of),hide_index=True)
+                    except Exception:
+                        st.warning('聚宽历史财报未通过取数或日期核验。')
 
     preset=st.radio('回测模式',['常规观察','低估观察','极端低估观察'],horizontal=True,key='bt_simple_mode')
     default_threshold={'常规观察':70,'低估观察':80,'极端低估观察':95}[preset]

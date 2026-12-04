@@ -90,10 +90,94 @@ def start_request(identity, adjust, deep):
     clear_result_on_next_render()
     st.rerun()
 
+def active_export_frame(active, identity, request_id):
+    if not active or active['status'] != 'ready' or active['id'] != request_id:
+        return None
+    frame = active['frame']
+    expected = 'stock:' + identity if re.fullmatch(r'[0-9]{6}', identity) else identity
+    if active['identity'] != expected or frame is None or frame.empty:
+        return None
+    if active['adjust'] != frame.attrs.get('adjust'):
+        return None
+    actual = ('stock:' + frame.attrs['stock_code'] if frame.attrs.get('stock_code')
+              else frame.attrs.get('dataset_identity'))
+    return frame if actual == expected else None
+
+
 def export_buttons(frame, filename, include_index=False, percent_points=None, ratios=(), identity=None, request_id=None):
-    # Fail closed: native static media URLs cannot be revoked reliably at query submission.
-    # No file bytes or download links are registered in this release.
-    st.warning('安全维护：CSV / Excel 文件下载暂时停用，防止旧请求文件错配。')
+    active = st.session_state.get('active_query_v715')
+    if identity is None or active_export_frame(active, identity, request_id) is None:
+        st.warning('当前页面尚未接入请求校验，CSV / Excel 暂不可下载。')
+        return
+
+    csv_column, excel_column = st.columns(2)
+    csv_clicked = csv_column.button('下载 CSV', key=f'csv_{request_id}')
+    excel_clicked = excel_column.button('下载 Excel', key=f'excel_{request_id}')
+    if not (csv_clicked or excel_clicked):
+        return
+
+    current = st.session_state.get('active_query_v715')
+    snapshot = active_export_frame(current, identity, request_id)
+    if snapshot is None:
+        st.warning('查询已经切换，请从当前结果重新发起下载。')
+        return
+
+    data = snapshot.rename_axis('日期').reset_index()
+    metadata = {
+        '数据集': current['identity'],
+        '请求编号': request_id,
+        '价格口径': current['adjust'],
+        '查询模式': '深度' if current['deep'] else '极速',
+        '行情来源': snapshot.attrs.get('price_source'),
+        '估值来源': snapshot.attrs.get('valuation_source'),
+        '国债来源': snapshot.attrs.get('bond_source'),
+    }
+    for label, value in reversed(list(metadata.items())):
+        data.insert(0, label, value)
+    if csv_clicked:
+        for column in data.select_dtypes(include=['object', 'string']).columns:
+            data[column] = data[column].map(
+                lambda value: "'" + value if isinstance(value, str)
+                and value.lstrip().startswith(('=', '+', '-', '@')) else value
+            )
+        content = data.to_csv(index=False).encode('utf-8-sig')
+        extension, mime = 'csv', 'text/csv'
+    else:
+        content = excel_bytes(data, percent_points=percent_points or (), ratios=ratios)
+        extension = 'xlsx'
+        mime = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
+    deliver_export(content, f'{filename}_{request_id[:8]}.{extension}', mime)
+
+
+def deliver_export(content, filename, mime):
+    import base64
+
+    delivery = st.components.v2.component(
+        'erp_verified_export',
+        html='<span aria-live="polite"></span>',
+        js="""
+export default function({data, parentElement}) {
+  const status = parentElement.querySelector('span');
+  if (status.dataset.delivered) return;
+  status.dataset.delivered = 'true';
+  const bytes = Uint8Array.from(atob(data.content), byte => byte.charCodeAt(0));
+  const url = URL.createObjectURL(new Blob([bytes], {type: data.mime}));
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = data.filename;
+  status.appendChild(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  status.textContent = '已发起浏览器下载';
+}
+""",
+    )
+    delivery(data={
+        'content': base64.b64encode(content).decode('ascii'),
+        'filename': filename,
+        'mime': mime,
+    }, key=f'delivery_{filename}')
 
 
 def codes(text):
@@ -1882,7 +1966,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.6')
+st.markdown('### 股债性价比 ✨ V7.1.7')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

@@ -139,3 +139,55 @@ def test_browser_switch_while_financial_report_is_loading(browser_app):
         expect(page.get_by_role("heading", name="当前结果：603773", exact=True)).to_have_count(0)
         expect(page.get_by_text("正在读取财报（缓存或数据接口），完成后显示来源及缺项")).to_have_count(0)
         browser.close()
+
+
+def test_download_matches_active_request(browser_app):
+    import pandas as pd
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as playwright:
+        binary = os.getenv("ERP_CHROMIUM_EXECUTABLE")
+        options = {"executable_path": binary, "args": ["--no-sandbox"]} if binary else {}
+        browser = playwright.chromium.launch(**options)
+        page = browser.new_page(accept_downloads=True)
+        page.goto(browser_app)
+        page.get_by_role("button", name="😋 股票选择 ▾").click()
+        field = page.get_by_role("textbox", name="🔍 搜索股票名称或代码")
+        field.fill("600519")
+        field.press("Enter")
+        expect(page.get_by_text("请确认代码、复权及查询模式后提交；旧结果已失效。")).to_be_visible()
+        page.get_by_role("button", name="🔍 提交个股查询").click()
+        header = page.get_by_text("数据集：600519｜请求编号：", exact=False)
+        expect(header).to_be_visible()
+        request_id = header.inner_text().split("请求编号：")[1].split("｜")[0]
+        page.get_by_text("导出数据", exact=True).click()
+
+        for label, reader in (("CSV", pd.read_csv), ("Excel", pd.read_excel)):
+            with page.expect_download() as download:
+                page.get_by_role("button", name=f"下载 {label}", exact=True).click()
+            data = reader(download.value.path())
+            assert set(data["请求编号"]) == {request_id}
+            assert set(data["数据集"]) == {"stock:600519"}
+            assert data.iloc[-1]["close"] == 1400.
+            assert data.iloc[-1]["erp"] == 8.
+            assert pd.to_datetime(data["日期"]).is_monotonic_increasing
+
+        field.fill("603773")
+        field.press("Enter")
+        expect(page.get_by_text("请确认代码、复权及查询模式后提交；旧结果已失效。")).to_be_visible()
+        expect(page.get_by_role("button", name="下载 CSV", exact=True)).to_have_count(0)
+        expect(page.get_by_role("button", name="下载 Excel", exact=True)).to_have_count(0)
+
+        page.get_by_role("button", name="🤗 大盘", exact=True).click()
+        market = page.get_by_text("数据集：market:000985｜请求编号：", exact=False)
+        expect(market).to_be_visible()
+        market_request = market.inner_text().split("请求编号：")[1].split("｜")[0]
+        page.get_by_text("导出数据", exact=True).click()
+        with page.expect_download() as download:
+            page.get_by_role("button", name="下载 CSV", exact=True).click()
+        market_data = pd.read_csv(download.value.path())
+        assert set(market_data["数据集"]) == {"market:000985"}
+        assert set(market_data["请求编号"]) == {market_request}
+        assert market_request != request_id
+        assert market_data.iloc[-1]["close"] == 3600.
+        browser.close()

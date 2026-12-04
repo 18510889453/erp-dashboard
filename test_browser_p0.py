@@ -282,6 +282,8 @@ def test_etf_and_index_exports_keep_price_types_separate(browser_app):
         ):
             if kind == "idx":
                 page.get_by_text("指数", exact=True).click()
+                expect(field).to_have_value("")
+                expect(page.get_by_text("数据集：idx:512880", exact=False)).to_have_count(0)
             field.fill(code)
             field.press("Enter")
             current = page.get_by_text(f"数据集：{kind}:{code}", exact=False)

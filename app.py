@@ -2457,8 +2457,8 @@ def main(stock_controls):
         elif mode=='ETF与指数':
             kind=st.radio('品种',['ETF','指数'],horizontal=True,key='typed_kind',on_change=invalidate_request)
             catalog=ETF_NAMES if kind=='ETF' else INDEX_NAMES
-            choice=st.selectbox('常用品种',['']+list(catalog),format_func=lambda c:catalog.get(c,'手动输入代码'),key='typed_choice',on_change=invalidate_request)
-            code=choice or st.text_input('六位证券代码',key='typed_query',on_change=invalidate_request)
+            choice=st.selectbox('常用品种',['']+list(catalog),format_func=lambda c:catalog.get(c,'手动输入代码'),key=f'typed_choice_{kind}',on_change=invalidate_request)
+            code=choice or st.text_input('六位证券代码',key=f'typed_query_{kind}',on_change=invalidate_request)
             if re.fullmatch(r'\d{6}',code): security_panel(('etf:' if kind=='ETF' else 'idx:')+code,years,export_history=True)
         elif mode=='个股':
             code, adjust, deep, signature = stock_controls

@@ -176,3 +176,98 @@ def chinabond_10y(start, end):
         raise ValueError("中债日期或收益率异常")
     result["中债到期收益率（%）"] = values
     return result.loc[result.date.between(pd.Timestamp(start), pd.Timestamp(end))]
+
+
+def sdk_query(script, *args):
+    try:
+        process = subprocess.run(
+            [sys.executable, "-c", script, *args], capture_output=True,
+            text=True, timeout=15, check=True,
+        )
+    except (subprocess.TimeoutExpired, subprocess.CalledProcessError) as exc:
+        raise ValueError("供应商 SDK 不可用，请检查账号权限、依赖与网络") from exc
+    record = next((line.removeprefix("ERP_DATA=") for line in process.stdout.splitlines()
+                   if line.startswith("ERP_DATA=")), None)
+    if record is None:
+        raise ValueError("供应商未返回数据")
+    return pd.DataFrame(json.loads(record))
+
+
+def ricequant_etf_daily(code, start, end):
+    if code not in {"512880", "588170", "588080"}:
+        raise ValueError("未配置米筐 ETF 代码映射")
+    symbol = f"{code}.XSHG"
+    script = """
+import os, sys, rqdatac as rq
+symbol, start, end = sys.argv[1:]
+rq.init(os.environ['RQDATA_USERNAME'], os.environ['RQDATA_PASSWORD'])
+result = rq.get_price([symbol], start_date=start, end_date=end, frequency='1d',
+                      fields=['close'], adjust_type='none', expect_df=True)
+if result is not None and not result.empty:
+    print('ERP_DATA=' + result.reset_index().to_json(orient='records', date_format='iso'))
+"""
+    frame = sdk_query(script, symbol, pd.Timestamp(start).date().isoformat(),
+                      pd.Timestamp(end).date().isoformat())
+    if not {"order_book_id", "close", "date"} <= set(frame) or not frame.order_book_id.eq(symbol).all():
+        raise ValueError("米筐缺少 ETF 行情或证券身份不符")
+    frame["date"] = pd.to_datetime(frame.date, format="ISO8601", errors="raise").dt.normalize()
+    if not frame.date.between(pd.Timestamp(start), pd.Timestamp(end)).all():
+        raise ValueError("米筐行情日期超出请求范围")
+    return frame
+
+
+def joinquant_income_at(code, as_of):
+    number, market = stock_symbol(code).split(".")
+    if market not in ("SH", "SZ"):
+        raise ValueError("聚宽核验目前支持沪深股票")
+    cutoff = pd.Timestamp(as_of).normalize()
+    symbol = f"{number}.{'XSHG' if market == 'SH' else 'XSHE'}"
+    script = """
+import os, sys, jqdatasdk as jq
+symbol, cutoff = sys.argv[1:]
+jq.auth(os.environ['JQDATA_USERNAME'], os.environ['JQDATA_PASSWORD'])
+income = jq.income
+query = jq.query(income.code, income.pubDate, income.statDate,
+                 income.operating_revenue, income.net_profit).filter(income.code == symbol)
+result = jq.get_fundamentals(query, date=cutoff)
+if result is not None and not result.empty:
+    print('ERP_DATA=' + result.to_json(orient='records', date_format='iso'))
+"""
+    frame = sdk_query(script, symbol, cutoff.date().isoformat())
+    required = {"code", "pubDate", "statDate", "operating_revenue", "net_profit"}
+    if len(frame) != 1 or not required <= set(frame) or not frame.code.eq(symbol).all():
+        raise ValueError("聚宽无唯一时点报表或证券身份不符")
+    published = pd.to_datetime(frame.pubDate, errors="raise").dt.normalize()
+    period = pd.to_datetime(frame.statDate, errors="raise").dt.normalize()
+    if not (published.ge(period) & published.le(cutoff)).all():
+        raise ValueError("聚宽报告期或披露日期与核验时点不符")
+    return frame.rename(columns={"code": "证券代码", "pubDate": "披露日期",
+                                 "statDate": "报告期", "operating_revenue": "单季营业收入（元）",
+                                 "net_profit": "单季合并净利润（元）"})
+
+
+def chinamoney_10y(start, end):
+    # Public close-curve endpoint. A failed or incomplete response is not replaced.
+    params = {"lang": "CN", "reference": "1", "bondType": "CYCC000",
+              "startDate": start.isoformat(), "endDate": end.isoformat(),
+              "termId": "1", "pageNum": "1", "pageSize": "500"}
+    response = requests.get(
+        "https://www.chinamoney.com.cn/ags/ms/cm-u-bk-currency/ClsYldCurvHis",
+        params=params, timeout=(3, 6),
+    )
+    response.raise_for_status()
+    payload = response.json()
+    if int(payload.get("data", {}).get("pageTotal", 0)) != 1:
+        raise ValueError("中国货币网收盘曲线未完整返回")
+    frame = pd.DataFrame(payload.get("records"))
+    required = {"newDateValueCN", "yearTermStr", "maturityYieldStr"}
+    if not required <= set(frame):
+        raise ValueError("中国货币网缺少曲线字段")
+    ten_year = frame.loc[pd.to_numeric(frame.yearTermStr, errors="coerce").eq(10)]
+    dates = pd.to_datetime(ten_year.newDateValueCN, errors="raise").dt.normalize()
+    yields = pd.to_numeric(ten_year.maturityYieldStr, errors="raise")
+    if (ten_year.empty or dates.duplicated().any()
+            or not dates.between(pd.Timestamp(start), pd.Timestamp(end)).all()
+            or not yields.between(-5, 20).all()):
+        raise ValueError("中国货币网10年期国债曲线日期或数值异常")
+    return pd.DataFrame({"date": dates, "中国货币网到期收益率（%）": yields})

@@ -1,3 +1,6 @@
+Warning: truncated output (original token count: 46056)
+Total output lines: 2797
+
 from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 import time
 import hashlib
@@ -7,6 +10,7 @@ from threading import BoundedSemaphore, Lock
 import pandas as pd
 import streamlit as st
 import akshare as ak
+import backup_sources as backups
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
@@ -472,6 +476,23 @@ def data_health_page():
     if rows: st.dataframe(pd.DataFrame(rows,columns=['接口','请求状态','耗时（秒）','北京时间']),hide_index=True)
     else: st.info('尚无请求记录，请先查询大盘或个股。')
 
+    with st.expander('备用接口与国债核验'):
+        for provider, key in [('Tushare','TUSHARE_TOKEN'),('理杏仁','LIXINGER_TOKEN')]:
+            st.caption(provider+'：'+('已配置，权限以实际查询为准' if os.environ.get(key) else '未配置'))
+        st.caption('BaoStock：沪深股票不复权日线备用。')
+        if st.button('对照中债10年期国债（最近14天）'):
+            try:
+                end=pd.Timestamp.now(tz='Asia/Shanghai').date()
+                reference=backups.chinabond_10y(end-timedelta(days=14),end)
+                current=bond()[['date','bond']].rename(columns={'bond':'系统收益率（%）'})
+                comparison=current.merge(reference,on='date',validate='one_to_one')
+                comparison['差值（基点）']=(100*(comparison['系统收益率（%）']-comparison['中债到期收益率（%）'])).round(2)
+                if comparison.empty: st.info('最近14天无可比的同日记录。')
+                else: st.dataframe(comparison,hide_index=True)
+                st.caption('对照结果仅用于核验。底层曲线口径可能不同。')
+            except Exception:
+                st.warning('中债对照暂不可用，请稍后重试。')
+
 # V6.4: durable-on-disk snapshots, isolated by instrument and adjustment.
 import sqlite3
 from contextlib import closing
@@ -674,6 +695,12 @@ def stock_price(code,adjust=""):
             with lock: preferences[code]=source
             return p,source
         except Exception as e: errors.append(source+': '+str(e)[:120])
+    if not adjust:
+        try:
+            p=clean(backups.baostock_daily(code,'2013-01-01',pd.Timestamp(end).date().isoformat()),{'date':'date','close':'close'}).dropna(subset=['close'])
+            if not p.empty: return p,'BaoStock 不复权日线'
+            raise ValueError('无有效收盘价')
+        except Exception as e: errors.append('BaoStock：'+str(e)[:100])
     raise RuntimeError('行情接口均失败：'+'；'.join(errors))
 
 @st.cache_data(ttl=3600,show_spinner=False)
@@ -1125,10 +1152,12 @@ def security_history(kind,code):
         sources=[('新浪基金日线',lambda:clean(ak.fund_etf_hist_sina(symbol=symbol),mapping)),('新浪原始API',lambda:direct_sina(symbol)),('腾讯原始API',lambda:direct_qq_price(symbol,'')),('东方财富基金日线',lambda:clean(ak.fund_etf_hist_em(symbol=code,period='daily',start_date=START,end_date=end,adjust=''),{'日期':'date','收盘':'close'}))]
     else:
         sources=[('新浪原始API',lambda:direct_sina(symbol)),('新浪指数日线',lambda:clean(ak.index_zh_daily_sina(symbol=symbol),mapping)),('腾讯指数日线',lambda:clean(ak.index_zh_daily_tx(symbol=symbol,start_date=START,end_date=end),mapping)),('腾讯原始API',lambda:direct_qq_price(symbol,''))]
+    if kind=='etf' and os.environ.get('TUSHARE_TOKEN'):
+        sources.append(('Tushare ETF日线',lambda:clean(backups.etf_daily(code,START,end),{'trade_date':'date','close':'close'})))
     def fetch():
         errors=[]; stale=[]
         for i,(label,fn) in enumerate(sources):
-            report_stage(10+i*20,'尝试 '+label)
+            report_stage(10+i*70//len(sources),'尝试 '+label)
             try:
                 p=fn().dropna(subset=['close']); p=p.loc[(p.date<daily_cutoff())&(p.date>=pd.Timestamp('2013-01-01'))].sort_values('date')
                 if p.empty or not p.close.gt(0).all(): raise ValueError('无有效行情')
@@ -1148,13 +1177,26 @@ def security_history(kind,code):
 def index_valuation(code):
     p=security_history('idx',code)
     report_stage(85,'获取指数估值及国债')
-    try: raw=index_data(code)
-    except Exception as e:
-        if code.startswith('399'): raise ValueError('国证指数估值尚无已验证接口；中证尝试：'+str(e)) from e
-        raise
-    pe=clean(raw,{'日期':'date','滚动市盈率':'pe'})
-    x=finish(combine(p.reset_index(),pe,bond()))
-    x.attrs.update(price_source=p.attrs.get('price_source','未知'),valuation_source='中证指数',adjust='指数点位',index_code=code)
+    end=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')
+    providers=[('中证指数',lambda:clean(index_data(code),{'日期':'date','滚动市盈率':'pe'}))]
+    if code in ('000001','399673'):
+        for provider, key in [('Tushare','TUSHARE_TOKEN'),('理杏仁','LIXINGER_TOKEN')]:
+            if os.environ.get(key):
+                providers.append((provider,lambda provider=provider:clean(backups.index_series(provider,code,end),{'date':'date','pe':'pe'})))
+    rates=bond()
+    errors=[]; usable=[]
+    for label,fetch_pe in providers:
+        try:
+            x=finish(combine(p.reset_index(),fetch_pe(),rates))
+            usable.append((label,x))
+            if x.erp.last_valid_index() == x.close.last_valid_index():
+                break
+        except Exception as e:
+            errors.append(label+'：'+str(e)[:100])
+    if not usable:
+        raise ValueError('；'.join(errors)+('；可配置 Tushare 或理杏仁备用估值' if code in ('000001','399673') else ''))
+    label,x=max(usable,key=lambda pair:pair[1].erp.last_valid_index())
+    x.attrs.update(price_source=p.attrs.get('price_source','未知'),valuation_source=label,adjust='指数点位',index_code=code)
     if '历史快照' in p.attrs.get('storage_status',''): x.attrs['storage_status']=p.attrs['storage_status']
     return x
 
@@ -1214,6 +1256,9 @@ FIN_FIELDS.update({
 })
 FIN_STATEMENTS = {
     '东方财富指标': ('ROE',),
+    'Tushare利润表': ('收入','营业总收入','营业成本','归母利润','合并净利润','毛利率'),
+    'Tushare资产负债表': ('总资产','总负债','负债率','净资产','商誉'),
+    'Tushare现金流量表': ('经营现金流','投资现金流','筹资现金流'),
     '东方财富利润表': ('收入','营业总收入','营业成本','归母利润','扣非利润','合并净利润','毛利率'),
     '东方财富利润表（近期）': ('收入',),
     '东方财富资产负债表': ('总资产','总负债','负债率','净资产','流动比率','商誉'),
@@ -1309,27 +1354,24 @@ def finance_card_supplements(details, code, report_date, disclosed):
     if pd.isna(disclosed):
         return {}
     sources = {
-        '收入': ('东方财富利润表', '东方财富利润表（近期）'),
-        '经营现金流': ('东方财富现金流量表', '东方财富现金流量表（近期）'),
-        '负债率': ('东方财富资产负债表',),
+        '收入': ('东方财富利润表', '东方财富利润表（近期）', 'Tushare利润表'),
+        '经营现金流': ('东方财富现金流量表', '东方财富现金流量表（近期）', 'Tushare现金流量表'),
+        '负债率': ('东方财富资产负债表','Tushare资产负债表'),
         'ROE': ('东方财富指标',),
     }
-    return {
-        item['指标']: item
-        for item in details
-        if item['指标'] in sources
-        and item['报表来源'] in sources[item['指标']]
-        and item['证券代码'] == code
-        and item['报告期'] == report_date
-        and pd.notna(item['披露日期'])
-        and item['披露日期'] == disclosed
-    }
+    matching = {}
+    for item in details:
+        sources_for_field = sources.get(item['指标'], ())
+        if (item['报表来源'] in sources_for_field and item['证券代码'] == code
+                and item['报告期'] == report_date and item['披露日期'] == disclosed):
+            matching.setdefault(item['指标'], item)
+    return matching
 
 
 @st.cache_resource(show_spinner=False)
 def finance_workers():
     # A timed-out provider may still be finishing. Bound running work across sessions.
-    return ThreadPoolExecutor(max_workers=6), BoundedSemaphore(6)
+    return ThreadPoolExecutor(max_workers=9), BoundedSemaphore(9)
 
 
 def recent_financial_statement(symbol, statement):
@@ -1361,6 +1403,8 @@ def recent_financial_statement(symbol, statement):
 
 
 def finance_source(code, api, kwargs):
+    if api == 'tushare_statement':
+        return finance_normalize(backups.financial_statement(code, kwargs['statement']))
     fetch = recent_financial_statement if api == 'recent_financial_statement' else getattr(ak, api)
     raw = fetch(**kwargs)
     if 'SECURITY_CODE' in raw:
@@ -1375,6 +1419,8 @@ def finance_source(code, api, kwargs):
 
 @st.cache_data(ttl=600,show_spinner=False)
 def finance_fetch(code,full=False):
+    import os
+
     symbol=('SH' if code.startswith('6') else 'BJ' if code.startswith(('4','8','92')) else 'SZ')+code
     attempts=[]; frames=[]
     indicator_symbol=f'{code}.{symbol[:2]}'
@@ -1383,75 +1429,7 @@ def finance_fetch(code,full=False):
     if full:
         sources.append(('东方财富现金流量表','stock_cash_flow_sheet_by_report_em',dict(symbol=symbol)))
     else:
-        sources.append(('东方财富现金流量表（近期）','recent_financial_statement',dict(symbol=symbol,statement='cash')))
-    sources.append(('东方财富利润表（近期）','recent_financial_statement',dict(symbol=symbol,statement='profit')))
-    if full:
-        if hasattr(ak, 'stock_financial_abstract_ths'):
-            sources.append(('同花顺摘要','stock_financial_abstract_ths',dict(symbol=code,indicator='按报告期')))
-        else:
-            attempts.append('同花顺摘要：当前 AKShare 未提供原摘要接口')
-    executor, slots = finance_workers()
-    futures = {}
-    for name, api, kwargs in sources:
-        if not slots.acquire(blocking=False):
-            attempts.append(name+'：接口繁忙，本次未发起')
-            continue
-        try:
-            future = executor.submit(finance_source, code, api, kwargs)
-        except Exception:
-            slots.release()
-            raise
-        future.add_done_callback(lambda _: slots.release())
-        futures[name] = future
-
-    _, pending = wait(futures.values(), timeout=25)
-    for name, future in futures.items():
-        if future in pending:
-            future.cancel()
-            attempts.append(name+'：超过本次等待时限')
-            continue
-        try:
-            frames.append((name,future.result()))
-            attempts.append(name+'：成功')
-        except Exception as e:
-            attempts.append(name+'：'+str(e)[:100])
-    if not frames: raise ValueError('；'.join(attempts))
-    # Keep each provider's report intact; do not mix different providers in ratios.
-    # Do not merge different disclosure versions or unknown report scopes.
-    # Prefer the latest coherent report with most core fields, not an incomplete EM frame.
-    core=['收入','归母利润','ROE','毛利率','经营现金流','负债率','净资产','合并净利润']
-    primary=[pair for pair in frames if pair[0] not in ('东方财富利润表（近期）','东方财富现金流量表（近期）')] or frames
-    name,f=max(primary,key=lambda pair:(pair[1].index.max(),sum(pd.notna(pair[1].iloc[-1].get(k)) for k in core)))
-    f=f.copy()
-    f.attrs['field_sources']={k:name+' / '+v for k,v in f.attrs.get('field_columns',{}).items()}
-    f.attrs.update(storage_status=name,attempts=attempts,stock_code=code,full=full,
-                   statement_details=finance_statement_details(frames,code))
-    return f
-
-def finance_scores(f,ordinary=False):
-    scores={}; values={}; risks=[]
-    if f.empty: return scores,values,risks
-    a=f.iloc[-1]; annual=f.loc[(f.index.month==12)&(f.index.day==31)]
-    def num(row,k):
-        v=row.get(k,np.nan); return float(v) if pd.notna(v) and np.isfinite(v) else np.nan
-    def put(k,v,s,desc):
-        if np.isfinite(v): scores[k]=s; values[k]=desc
-    def tier(v,thresholds): return next((s for t,s in thresholds if v>=t),0)
-    today=pd.Timestamp.now(tz='Asia/Shanghai').tz_localize(None).normalize()
-    fresh=(today-a.name).days <= (550 if a.name.month==12 and a.name.day==31 else 190)
-    if (today-a.name).days>190: risks.append('最新报告期较旧，请核对是否已有更新季报；年度分析单独保留')
-    r=num(a,'收入同比'); p=num(a,'归母利润'); g=num(a,'利润同比')
-    put('收入增长',r,tier(r,[(20,6),(10,5),(5,4),(0,3),(-9.999999,1)]),f'营收同比 {r:.2f}%')
-    prev=f.loc[f.index==a.name-pd.DateOffset(years=1)]
-    old=num(prev.iloc[-1],'归母利润') if not prev.empty else np.nan
-    if p<0: risks.append('本期归母净利润为负')
-    if np.isfinite(p) and np.isfinite(old):
-        if old>0 and p>0:
-            g=100*(p/old-1); points=tier(g,[(30,6),(15,5),(5,4),(0,3),(-19.999999,1)]); desc=f'归母利润同比 {g:.2f}%'
-        elif old<0 and p>0: points,desc=5,'扭亏为盈'
-        elif old<0 and p<=0:
-            g=100*(p-old)/abs(old); points=tier(g,[(50,3),(20,2),(0.00000001,1)]); desc=f'亏损改善幅度 {g:+.2f}%（正值为收窄）'
-        elif old>0 and p<0: points,desc=0,'由盈转亏'; risks.append(desc)
+        sources.append(('东方财富现金流量表（近期）','recent_financial_statement',dict(symbol=symbol…1056 tokens truncated…end(desc)
         elif old==0 and p>0: points,desc=3,'由盈亏平衡转为盈利'
         else: points,desc=0,'利润为零或转为亏损'
         put('利润增长',p,points,desc)
@@ -2185,7 +2163,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.16')
+st.markdown('### 股债性价比 ✨ V7.1.17')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

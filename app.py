@@ -1145,7 +1145,49 @@ def security_history(kind,code):
     p.attrs.update(dataset_identity=f'{kind}:{code}', adjust='不复权' if kind=='etf' else '指数点位')
     return p
 
+@st.cache_data(ttl=900,show_spinner=False)
+def semiconductor_index_series():
+    code='950125'
+    today=pd.Timestamp.now(tz='Asia/Shanghai').normalize()
+    for start in (START,(today-pd.Timedelta(days=21)).strftime('%Y%m%d')):
+        try:
+            reply=direct_get('中证指数950125','https://www.csindex.com.cn/csindex-home/perf/index-perf',
+                             {'indexCode':code,'startDate':start,'endDate':today.strftime('%Y%m%d')})
+            raw=pd.DataFrame(reply.get('data'))
+        except (ValueError, requests.RequestException, AttributeError):
+            continue
+        if raw.empty:
+            continue
+        if 'indexCode' not in raw or not raw.indexCode.astype(str).eq(code).all():
+            raise ValueError('中证指数回包身份与950125不一致')
+        if not {'tradeDate','close'}<=set(raw):
+            continue
+        if 'peg' not in raw:
+            raw['peg']=np.nan
+        series=clean(raw,{'tradeDate':'date','close':'close','peg':'pe'})
+        if series.close.notna().any():
+            series.attrs['short_history']=start!=START
+            return series
+    raise ValueError('中证指数暂未返回950125的历史点位')
+
+
 def index_valuation(code):
+    if code=='950125':
+        report_stage(60,'查询中证官方指数点位及估值')
+        official=semiconductor_index_series()
+        if not official.pe.gt(0).any():
+            raise ValueError('已取得指数点位，但中证暂未返回有效滚动市盈率')
+        report_stage(85,'获取国债收益率并计算ERP')
+        try:
+            rates=bond()
+        except Exception as exc:
+            raise ValueError('已取得指数点位和估值，但国债收益率暂不可用') from exc
+        prices=official[['date','close']].dropna(subset=['close'])
+        x=finish(combine(prices,official[['date','pe']],rates))
+        x.attrs.update(price_source='中证指数官方日线',valuation_source='中证指数',
+                       adjust='指数点位',index_code=code,
+                       short_history=official.attrs['short_history'])
+        return x
     p=security_history('idx',code)
     report_stage(85,'获取指数估值及国债')
     try: raw=index_data(code)
@@ -1188,7 +1230,10 @@ def security_panel(key,years,export_history=False):
     if target:
         st.caption('指数估值：'+target+'（ETF展示跟踪指数估值，不是基金自身PE）' if kind=='etf' else '指数自身估值')
         try:
-            x=with_progress(lambda:index_valuation(target)); show(x,INDEX_NAMES.get(target,target),years)
+            x=with_progress(lambda:index_valuation(target))
+            if x.attrs.get('short_history'):
+                st.info('暂取得近期指数数据。历史分位和区间统计仅在满足各自样本要求时显示。')
+            show(x,INDEX_NAMES.get(target,target),years)
         except Exception as e: st.warning('指数估值暂不可用：'+str(e)[:160])
     else: st.info('跟踪指数：'+ETF_TRACK_NAMES.get(code,'未确认')+'；指数代码或估值接口待核验，暂只展示基金价格。')
     st.caption('ETF及指数独立评分、回测尚待接入。')
@@ -2148,7 +2193,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.14')
+st.markdown('### 股债性价比 ✨ V7.1.19 · 950125 修复')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

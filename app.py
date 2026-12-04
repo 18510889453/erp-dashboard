@@ -1883,6 +1883,10 @@ account_panel()
 init_watch()
 red_divider()
 st.markdown('### 股债性价比 ✨ V7.1.6')
+# Match this fingerprint against app.py from the release commit independently.
+source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
+st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')
+
 def event_samples(x, mask, horizon, cost=0., independent=True):
     """Signal at t close, enter t+1 close, exit t+1+horizon close."""
     rows=[]; last_exit=-1; close=x.close.to_numpy(dtype=float)

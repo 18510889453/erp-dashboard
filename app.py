@@ -2431,8 +2431,10 @@ def main(stock_controls):
         elif mode=='批量导入':
             keyword=st.text_input('🔍 按股票名称或代码筛选',placeholder='例如：银行、证券、6005',key='batch_name_query').strip()
             selected=[]
+            search_names={}
             if keyword:
-                names,matches,count=stock_search(keyword)
+                search_names,matches,count=stock_search(keyword)
+                names=search_names
                 if count<5000: st.caption('名称库可能不完整，可直接粘贴股票代码。')
                 if matches:
                     st.caption(f'找到 {len(matches)} 只匹配股票'+('，显示前100只' if len(matches)>100 else ''))
@@ -2487,9 +2489,15 @@ def main(stock_controls):
                 st.caption(f'行情历史返回：{len(saved[2])}｜当前ERP：{int(table["ERP"].notna().sum()) if "ERP" in table else 0}｜历史ERP过期：{int(table["状态"].astype(str).str.startswith("过期ERP").sum())}｜未返回历史：{len(pool)-len(saved[2])}')
                 order=st.selectbox('排序',['原完成顺序','ERP','历史分位'])
                 if order in table.columns: table=table.sort_values(order,ascending=False,na_position='last')
-                with st.spinner('正在加载股票名称库（首次查询可能稍慢）'):
-                    names, name_count=stock_names()
-                if name_count<5000: st.caption(f'在线名称库获取 {name_count} 条，未匹配名称显示为股票代码。')
+                names=st.session_state.get('batch_names',FALLBACK_NAMES)
+                names={**names,**search_names}
+                if any(code not in names for code in pool):
+                    if st.button('补全证券名称',key='load_batch_names'):
+                        with st.spinner('正在加载股票名称库'):
+                            names,_=stock_names()
+                        st.session_state['batch_names']=names
+                    if any(code not in names for code in pool):
+                        st.caption('暂未匹配名称的证券显示代码。')
                 table=table.reset_index(drop=True).copy()
                 table.insert(0,'名称',table['代码'].map(names).fillna(table['代码']))
                 histories=saved[2]

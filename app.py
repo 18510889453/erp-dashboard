@@ -100,6 +100,7 @@ def active_export_frame(active, identity, request_id):
     if active['adjust'] != frame.attrs.get('adjust'):
         return None
     actual = ('stock:' + frame.attrs['stock_code'] if frame.attrs.get('stock_code')
+              else 'idx:' + frame.attrs['index_code'] if frame.attrs.get('index_code')
               else frame.attrs.get('dataset_identity'))
     return frame if actual == expected else None
 
@@ -131,6 +132,9 @@ def export_buttons(frame, filename, include_index=False, percent_points=None, ra
         '估值来源': snapshot.attrs.get('valuation_source'),
         '国债来源': snapshot.attrs.get('bond_source'),
     }
+    if current['identity'].startswith(('etf:', 'idx:')):
+        data = data.rename(columns={'close': '基金收盘价' if current['identity'].startswith('etf:') else '指数收盘点位'})
+        metadata['数据内容'] = '历史行情'
     for label, value in reversed(list(metadata.items())):
         data.insert(0, label, value)
     export_file(data, filename, request_id, format_requested, percent_points or (), ratios)
@@ -1138,6 +1142,7 @@ def security_history(kind,code):
     report_stage(5,'检查证券历史缓存')
     p=snapshot('security:v712:'+kind+':'+code,fetch,column='close')
     attrs=dict(p.attrs); p=p.set_index('date').sort_index(); p.attrs=attrs
+    p.attrs.update(dataset_identity=f'{kind}:{code}', adjust='不复权' if kind=='etf' else '指数点位')
     return p
 
 def index_valuation(code):
@@ -1153,11 +1158,16 @@ def index_valuation(code):
     if '历史快照' in p.attrs.get('storage_status',''): x.attrs['storage_status']=p.attrs['storage_status']
     return x
 
-def security_panel(key,years):
+def security_panel(key,years,export_history=False):
     kind,code=key.split(':'); names=typed_names({}); title=names.get(key,key)
     st.subheader(title+' · '+code)
     favorite_button(key,'typed_favorite_'+key)
-    p=with_progress(lambda:security_history(kind,code))
+    fetch=lambda:security_history(kind,code)
+    if export_history:
+        p=query_result(key,'不复权' if kind=='etf' else '指数点位',False,fetch)
+        if p is None: return
+    else:
+        p=with_progress(fetch)
     if p.empty: st.warning('暂无有效行情'); return
     st.metric('最新收盘价' if kind=='etf' else '最新指数点位',f'{p.close.iloc[-1]:.3f}')
     st.caption('行情日期：'+date_label(p.index[-1])+' · '+p.attrs.get('price_source','未知来源'))
@@ -1169,6 +1179,11 @@ def security_panel(key,years):
         st.caption('最终来源：'+p.attrs.get('price_source','未知'))
     view=p.loc[p.index>=p.index.max()-pd.DateOffset(years=years)] if years else p
     f=go.Figure(go.Scatter(x=view.index,y=view.close,name=title,line=dict(color='#E05260'))); time_axis(f); f.update_layout(height=360,template='plotly_white'); st.plotly_chart(f,use_container_width=True)
+    if export_history:
+        request_id=st.session_state['active_query_v715']['id']
+        st.caption(f'数据集：{key}｜请求编号：{request_id}｜口径：{p.attrs["adjust"]}')
+        with st.expander('导出行情数据'):
+            export_buttons(p,'data_'+key.replace(':','_'),identity=key,request_id=request_id)
     target=code if kind=='idx' else ETF_TRACK.get(code)
     if target:
         st.caption('指数估值：'+target+'（ETF展示跟踪指数估值，不是基金自身PE）' if kind=='etf' else '指数自身估值')
@@ -1991,7 +2006,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.8')
+st.markdown('### 股债性价比 ✨ V7.1.9')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')
@@ -2348,7 +2363,7 @@ def query_result(identity, adjust, deep, fetch):
         clear_result_on_next_render()
         st.rerun()
     if active['status'] == 'error':
-        if identity.startswith('stock:'):
+        if identity.startswith(('stock:', 'etf:', 'idx:')):
             message = '请核对证券代码。代码正确时，可稍后重试。'
         else:
             message = '暂时无法取得大盘数据，请稍后重试。'
@@ -2414,11 +2429,11 @@ def main(stock_controls):
             st.markdown('#### 上证指数与ERP历史走势')
             show(x,'上证指数',years)
         elif mode=='ETF与指数':
-            kind=st.radio('品种',['ETF','指数'],horizontal=True,key='typed_kind',on_change=clear_result_on_next_render)
+            kind=st.radio('品种',['ETF','指数'],horizontal=True,key='typed_kind',on_change=invalidate_request)
             catalog=ETF_NAMES if kind=='ETF' else INDEX_NAMES
-            choice=st.selectbox('常用品种',['']+list(catalog),format_func=lambda c:catalog.get(c,'手动输入代码'),key='typed_choice',on_change=clear_result_on_next_render)
-            code=choice or st.text_input('六位证券代码',key='typed_query',on_change=clear_result_on_next_render)
-            if re.fullmatch(r'\d{6}',code): security_panel(('etf:' if kind=='ETF' else 'idx:')+code,years)
+            choice=st.selectbox('常用品种',['']+list(catalog),format_func=lambda c:catalog.get(c,'手动输入代码'),key='typed_choice',on_change=invalidate_request)
+            code=choice or st.text_input('六位证券代码',key='typed_query',on_change=invalidate_request)
+            if re.fullmatch(r'\d{6}',code): security_panel(('etf:' if kind=='ETF' else 'idx:')+code,years,export_history=True)
         elif mode=='个股':
             code, adjust, deep, signature = stock_controls
             if st.session_state.get('submitted_stock_v715') == signature:

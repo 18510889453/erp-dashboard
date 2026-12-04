@@ -36,6 +36,15 @@ def market():
     x.attrs.update(dataset_identity='market:000985', adjust='指数点位')
     return x
 
+def security_history(kind, code):
+    prices = stub_series(1.25 if kind == 'etf' else 3700.)[['close']]
+    prices.attrs.update(dataset_identity=f'{kind}:{code}', price_source='测试夹具',
+                        adjust='不复权' if kind == 'etf' else '指数点位')
+    return prices
+
+def index_valuation(code):
+    raise ValueError('该测试指数无可用估值')
+
 def finance_fetch(code, full=False):
     x = pd.DataFrame({'收入':[100_000_000.]}, index=pd.DatetimeIndex(['2026-09-30']))
     x.attrs.update(stock_code=code, full=full, storage_status='测试夹具')

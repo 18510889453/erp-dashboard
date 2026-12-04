@@ -261,3 +261,41 @@ def test_batch_export_uses_current_batch(browser_app):
         expect(caption).to_be_visible()
         assert first not in caption.inner_text()
         browser.close()
+
+
+def test_etf_and_index_exports_keep_price_types_separate(browser_app):
+    import pandas as pd
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as playwright:
+        binary = os.getenv("ERP_CHROMIUM_EXECUTABLE")
+        options = {"executable_path": binary, "args": ["--no-sandbox"]} if binary else {}
+        browser = playwright.chromium.launch(**options)
+        page = browser.new_page(accept_downloads=True)
+        page.goto(browser_app)
+        page.get_by_role("button", name="😋 股票选择 ▾").click()
+        page.get_by_role("button", name="🧩 ETF与指数").click()
+        field = page.get_by_role("textbox", name="六位证券代码")
+        for kind, code, column, price in (
+            ("etf", "512880", "基金收盘价", 1.25),
+            ("idx", "000300", "指数收盘点位", 3700.),
+        ):
+            if kind == "idx":
+                page.get_by_text("指数", exact=True).click()
+            field.fill(code)
+            field.press("Enter")
+            current = page.get_by_text(f"数据集：{kind}:{code}", exact=False)
+            expect(current).to_be_visible()
+            request_id = current.inner_text().split("请求编号：")[1].split("｜")[0]
+            expect(page.get_by_text("指数估值暂不可用", exact=False)).to_be_visible()
+            page.get_by_text("导出行情数据", exact=True).click()
+            for label, reader in (("CSV", pd.read_csv), ("Excel", pd.read_excel)):
+                page.get_by_role("button", name=f"下载 {label}", exact=True).click()
+                with page.expect_download() as download:
+                    page.get_by_role("button", name="保存文件", exact=True).click()
+                data = reader(download.value.path())
+                assert set(data["数据集"]) == {f"{kind}:{code}"}
+                assert set(data["请求编号"]) == {request_id}
+                assert data[column].iloc[-1] == price
+                assert {"pe", "erp"}.isdisjoint(data.columns)
+        browser.close()

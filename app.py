@@ -1589,7 +1589,11 @@ def finance_fetch(code,full=False):
                    statement_details=finance_statement_details(frames,code))
     return f
 
+FINANCIAL_COMPANY_TYPES={'600036':'银行','601318':'保险及综合金融'}
+
+
 def finance_scores(f,ordinary=False):
+    ordinary=ordinary and f.attrs.get('stock_code') not in FINANCIAL_COMPANY_TYPES
     scores={}; values={}; risks=[]
     if f.empty: return scores,values,risks
     a=f.iloc[-1]; annual=f.loc[(f.index.month==12)&(f.index.day==31)]
@@ -1650,7 +1654,12 @@ def finance_panel(code):
     st.markdown('#### 💰 公司基本面分析 · '+code)
     if not st.checkbox('加载真实财报（按需查询）',key='fin_'+code): return {},{}
     full=st.checkbox('获取完整现金流历史及额外备用来源',key='finfull_'+code)
-    ordinary=st.checkbox('确认属于普通非金融企业（启用通用偿债及现金流评分）',key='finordinary_'+code)
+    company_type=FINANCIAL_COMPANY_TYPES.get(code)
+    if company_type:
+        ordinary=False
+        st.caption(f'行业：{company_type}。通用现金流、偿债、负债率及商誉规则不适用，行业专用评分待接入。')
+    else:
+        ordinary=st.checkbox('确认属于普通非金融企业（启用通用偿债及现金流评分）',key='finordinary_'+code)
     active=st.session_state.get('active_query_v715')
     try:
         with st.spinner('正在读取财报（缓存或数据接口），完成后显示来源及缺项'):
@@ -2435,7 +2444,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.24')
+st.markdown('### 股债性价比 ✨ V7.1.25')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

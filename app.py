@@ -1650,29 +1650,54 @@ def finance_scores(f,ordinary=False):
             if k not in ('ROE','盈利稳定性'): scores.pop(k); values.pop(k,None)
     return scores,values,risks
 
-def financial_disclosure_panel(code):
-    # Reviewed disclosures for a fixed report date, separate from live provider fields.
-    with st.expander('金融行业指标｜正式披露'):
-        st.caption('数据截至 2026/9/30 · 已核对的披露快照，后续报告期需更新。')
-        if code=='600036':
-            rows=[
+FINANCIAL_DISCLOSURES={
+    '600036':{
+        'columns':('计算口径','核心一级资本充足率','一级资本充足率','资本充足率'),
+        'periods':{
+            '2026-09-30':('2026-10-31','https://static.cninfo.com.cn/finalpage/2026-10-31/1225649239.PDF',[
                 ('集团高级法','14.39%','16.89%','18.65%'),
                 ('集团权重法','12.08%','14.18%','15.28%'),
-            ]
-            columns=['计算口径','核心一级资本充足率','一级资本充足率','资本充足率']
-            source='https://static.cninfo.com.cn/finalpage/2026-10-31/1225649239.PDF'
-        else:
-            rows=[
+            ]),
+            '2026-06-30':('2026-08-28','https://static.cninfo.com.cn/finalpage/2026-08-28/1225531453.PDF',[
+                ('集团高级法','14.07%','16.59%','18.33%'),
+                ('集团权重法','11.84%','13.96%','15.06%'),
+            ]),
+        },
+    },
+    '601318':{
+        'columns':('保险子公司','核心偿付能力充足率','综合偿付能力充足率'),
+        'periods':{
+            '2026-09-30':('2026-10-29','https://big5.sse.com.cn/site/cht/www.sse.com.cn/disclosure/listedinfo/announcement/c/new/2026-10-29/601318_20261029_0BZZ.pdf',[
                 ('平安寿险','137.7%','187.6%'),
                 ('平安产险','163.9%','216.9%'),
                 ('平安养老险','294.2%','409.5%'),
                 ('平安健康险','238.3%','280.2%'),
-            ]
-            columns=['保险子公司','核心偿付能力充足率','综合偿付能力充足率']
-            source='https://big5.sse.com.cn/site/cht/www.sse.com.cn/disclosure/listedinfo/announcement/c/new/2026-10-29/601318_20261029_0BZZ.pdf'
+            ]),
+            '2026-06-30':('2026-08-21','https://static.cninfo.com.cn/finalpage/2026-08-21/1225487480.PDF',[
+                ('平安寿险','133.8%','185.5%'),
+                ('平安产险','179.3%','228.5%'),
+                ('平安养老险','318.9%','430.0%'),
+                ('平安健康险','247.5%','289.0%'),
+            ]),
+        },
+    },
+}
+
+
+def financial_disclosure_panel(code):
+    disclosure=FINANCIAL_DISCLOSURES[code]
+    periods=disclosure['periods']
+    ordered=sorted(periods,reverse=True)
+    with st.expander('金融行业指标｜正式披露'):
+        period=st.selectbox('行业指标报告期',ordered,key='industry_period_'+code)
+        published,source,rows=periods[period]
+        st.caption(f'报告期：{period} · 披露日期：{published}。经人工核对的披露数据，后续报告需补录。')
+        if code=='601318':
             st.caption('各行分别对应保险子公司，集团层面指标需另行核对。')
-        st.dataframe(pd.DataFrame(rows,columns=columns),hide_index=True)
-        st.link_button('查看 2026 年第三季度报告',source)
+        st.dataframe(pd.DataFrame(rows,columns=disclosure['columns']),hide_index=True)
+        st.link_button('查看所选报告期原文',source)
+        if period==ordered[0] and len(ordered)>1:
+            st.caption(f'如本期缺项，可切换至 {ordered[1]} 查阅上期原值。')
         st.caption('仅展示披露数据，暂未纳入综合评分。')
 
 
@@ -2471,7 +2496,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.26')
+st.markdown('### 股债性价比 ✨ V7.1.27')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

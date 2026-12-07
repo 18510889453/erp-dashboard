@@ -1684,6 +1684,7 @@ FINANCIAL_DISCLOSURES={
 }
 
 
+@st.fragment
 def financial_disclosure_panel(code):
     disclosure=FINANCIAL_DISCLOSURES[code]
     periods=disclosure['periods']
@@ -1709,18 +1710,26 @@ def finance_panel(code):
     if company_type:
         ordinary=False
         st.caption(f'行业：{company_type}。通用现金流、偿债、负债率及商誉规则不适用，行业专用评分待接入。')
-        financial_disclosure_panel(code)
     else:
         ordinary=st.checkbox('确认属于普通非金融企业（启用通用偿债及现金流评分）',key='finordinary_'+code)
     active=st.session_state.get('active_query_v715')
+    error=None
     try:
         with st.spinner('正在读取财报（缓存或数据接口），完成后显示来源及缺项'):
             f=finance_fetch(code,full)
-    except Exception as e: st.warning('财报暂不可用：'+str(e)[:400]); return {},{}
+    except Exception as exc:
+        error=exc
     if active and (not request_matches(st.session_state.get('active_query_v715'),active) or active['identity']!='stock:'+code or active['status']!='ready'):
         st.error('财报请求已失效，拒绝展示'); return {},{}
+    if error is not None:
+        st.warning('财报暂不可用：'+str(error)[:400])
+        if company_type:
+            financial_disclosure_panel(code)
+        return {},{}
     if f.attrs.get('stock_code')!=code or f.attrs.get('full')!=full:
         st.error('财报身份或查询模式不一致，已停止展示'); return {},{}
+    if company_type:
+        financial_disclosure_panel(code)
     a=f.iloc[-1]
     statement_details=f.attrs.get('statement_details', [])
     supplements=finance_card_supplements(statement_details,code,a.name,a.get('披露日期'))
@@ -2496,7 +2505,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.27')
+st.markdown('### 股债性价比 ✨ V7.1.28')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

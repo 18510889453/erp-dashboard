@@ -465,6 +465,11 @@ def stock_search(query):
         except Exception: pass
     return names,match_stock_names(query,names),count
 
+@st.cache_data(ttl=3600,show_spinner=False)
+def tushare_probe_cached(day):
+    return backups.tushare_probe(day)
+
+
 def data_health_page():
     st.subheader('数据源运行状态')
     st.caption('仅显示本进程最近一次原始API HTTP请求；响应成功不代表数据字段或覆盖率已通过核验。')
@@ -480,22 +485,45 @@ def data_health_page():
         for provider, keys in credentials.items():
             configured = all(os.environ.get(key) for key in keys)
             st.caption(provider+'：'+('已配置，权限以实际查询为准' if configured else '未配置'))
+        if os.environ.get('TUSHARE_TOKEN') and st.button('测试 Tushare 接口权限'):
+            with st.spinner('正在测试五个只读接口'):
+                day=pd.Timestamp.now(tz='Asia/Shanghai').strftime('%Y%m%d')
+                st.dataframe(pd.DataFrame(tushare_probe_cached(day)),hide_index=True)
         st.caption('BaoStock：沪深股票不复权日线备用。')
         benchmark = st.selectbox('10年期国债对照曲线', ['中债','中国货币网'])
         if st.button('获取最近14天同日对照'):
+            end=pd.Timestamp.now(tz='Asia/Shanghai').date()
+            fetch=backups.chinabond_10y if benchmark=='中债' else backups.chinamoney_10y
             try:
-                end=pd.Timestamp.now(tz='Asia/Shanghai').date()
-                fetch = backups.chinabond_10y if benchmark=='中债' else backups.chinamoney_10y
                 reference=fetch(end-timedelta(days=14),end)
-                field=benchmark+'到期收益率（%）'
+            except requests.Timeout:
+                st.warning(benchmark+'请求超时。')
+                return
+            except requests.HTTPError as exc:
+                status=exc.response.status_code if exc.response is not None else '未知'
+                st.warning(f'{benchmark}请求失败（HTTP {status}）。')
+                return
+            except requests.RequestException:
+                st.warning(benchmark+'网络连接失败。')
+                return
+            except (ValueError, TypeError, KeyError):
+                st.warning(benchmark+'返回的数据格式或字段未通过校验。')
+                return
+            if reference.empty:
+                st.info(benchmark+'未返回最近14天的10年期记录。')
+                return
+            try:
                 current=bond()[['date','bond']].rename(columns={'bond':'系统收益率（%）'})
                 comparison=current.merge(reference,on='date',validate='one_to_one')
-                comparison['差值（基点）']=(100*(comparison['系统收益率（%）']-comparison[field])).round(2)
-                if comparison.empty: st.info('最近14天无可比的同日记录。')
-                else: st.dataframe(comparison,hide_index=True)
-                st.caption('对照结果仅用于核验。底层曲线口径可能不同。')
             except Exception:
-                st.warning(benchmark+'对照暂不可用。')
+                st.warning('已取得对照曲线，系统国债数据暂不可用于同日比较。')
+                st.dataframe(reference,hide_index=True)
+                return
+            field=benchmark+'到期收益率（%）'
+            comparison['差值（基点）']=(100*(comparison['系统收益率（%）']-comparison[field])).round(2)
+            if comparison.empty: st.info('最近14天无可比的同日记录。')
+            else: st.dataframe(comparison,hide_index=True)
+            st.caption('对照结果仅用于核验。底层曲线口径可能不同。')
 
 # V6.4: durable-on-disk snapshots, isolated by instrument and adjustment.
 import sqlite3
@@ -2376,7 +2404,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.22')
+st.markdown('### 股债性价比 ✨ V7.1.23')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

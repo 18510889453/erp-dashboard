@@ -1650,6 +1650,32 @@ def finance_scores(f,ordinary=False):
             if k not in ('ROE','盈利稳定性'): scores.pop(k); values.pop(k,None)
     return scores,values,risks
 
+def financial_disclosure_panel(code):
+    # Reviewed disclosures for a fixed report date, separate from live provider fields.
+    with st.expander('金融行业指标｜正式披露'):
+        st.caption('数据截至 2026/9/30 · 已核对的披露快照，后续报告期需更新。')
+        if code=='600036':
+            rows=[
+                ('集团高级法','14.39%','16.89%','18.65%'),
+                ('集团权重法','12.08%','14.18%','15.28%'),
+            ]
+            columns=['计算口径','核心一级资本充足率','一级资本充足率','资本充足率']
+            source='https://static.cninfo.com.cn/finalpage/2026-10-31/1225649239.PDF'
+        else:
+            rows=[
+                ('平安寿险','137.7%','187.6%'),
+                ('平安产险','163.9%','216.9%'),
+                ('平安养老险','294.2%','409.5%'),
+                ('平安健康险','238.3%','280.2%'),
+            ]
+            columns=['保险子公司','核心偿付能力充足率','综合偿付能力充足率']
+            source='https://big5.sse.com.cn/site/cht/www.sse.com.cn/disclosure/listedinfo/announcement/c/new/2026-10-29/601318_20261029_0BZZ.pdf'
+            st.caption('各行分别对应保险子公司，集团层面指标需另行核对。')
+        st.dataframe(pd.DataFrame(rows,columns=columns),hide_index=True)
+        st.link_button('查看 2026 年第三季度报告',source)
+        st.caption('仅展示披露数据，暂未纳入综合评分。')
+
+
 def finance_panel(code):
     st.markdown('#### 💰 公司基本面分析 · '+code)
     if not st.checkbox('加载真实财报（按需查询）',key='fin_'+code): return {},{}
@@ -1658,6 +1684,7 @@ def finance_panel(code):
     if company_type:
         ordinary=False
         st.caption(f'行业：{company_type}。通用现金流、偿债、负债率及商誉规则不适用，行业专用评分待接入。')
+        financial_disclosure_panel(code)
     else:
         ordinary=st.checkbox('确认属于普通非金融企业（启用通用偿债及现金流评分）',key='finordinary_'+code)
     active=st.session_state.get('active_query_v715')
@@ -2444,7 +2471,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.25')
+st.markdown('### 股债性价比 ✨ V7.1.26')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

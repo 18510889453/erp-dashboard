@@ -1253,10 +1253,17 @@ def chinext50_pe_reference():
     rows=[row for row in payload['data']['rows'] if str(row.get('indexcode'))=='399673']
     if len(rows)!=1 or rows[0].get('indexname')!='创业板50':
         raise ValueError('国证回包未唯一确认创业板50身份')
-    pe=float(rows[0]['peDynamic'])
-    if not np.isfinite(pe) or pe<=0:
-        raise ValueError('国证回包无有效滚动市盈率')
-    return pe
+    reference={}
+    for field,label in [('peDynamic','滚动市盈率'),('peStatic','静态市盈率'),('pb','市净率')]:
+        try:
+            value=float(rows[0].get(field))
+        except (TypeError,ValueError):
+            continue
+        if np.isfinite(value) and value>0:
+            reference[label]=value
+    if not reference:
+        raise ValueError('国证回包无有效估值参考')
+    return reference
 
 
 def index_valuation(code):
@@ -1364,8 +1371,9 @@ def security_panel(key,years,export_history=False,display_name=None):
                 except Exception:
                     st.caption('国证指数滚动市盈率参考暂未取得。')
                 else:
-                    st.metric('滚动市盈率参考',f'{reference:.2f} 倍')
-                    st.caption('来源：国证指数 · 399673 创业板50。估值日期未核验，此参考值不参与 ERP 或历史分位计算。')
+                    for label,value in reference.items():
+                        st.metric(f'{label}参考',f'{value:.2f} 倍')
+                    st.caption('来源：[国证指数 · 399673 创业板50](https://www.cnindex.com.cn/module/index-detail.html?act_menu=1&indexCode=399673)。估值日期未核验，以上参考值不参与 ERP 或历史分位计算。')
                 with st.expander('历史估值接口详情'):
                     st.write(str(e)[:160])
             else:
@@ -2529,7 +2537,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.30')
+st.markdown('### 股债性价比 ✨ V7.1.31')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

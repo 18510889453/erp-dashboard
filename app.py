@@ -1684,21 +1684,19 @@ FINANCIAL_DISCLOSURES={
 }
 
 
-@st.fragment
 def financial_disclosure_panel(code):
     disclosure=FINANCIAL_DISCLOSURES[code]
     periods=disclosure['periods']
     ordered=sorted(periods,reverse=True)
     with st.expander('金融行业指标｜正式披露'):
-        period=st.selectbox('行业指标报告期',ordered,key='industry_period_'+code)
-        published,source,rows=periods[period]
-        st.caption(f'报告期：{period} · 披露日期：{published}。经人工核对的披露数据，后续报告需补录。')
-        if code=='601318':
-            st.caption('各行分别对应保险子公司，集团层面指标需另行核对。')
-        st.dataframe(pd.DataFrame(rows,columns=disclosure['columns']),hide_index=True)
-        st.link_button('查看所选报告期原文',source)
-        if period==ordered[0] and len(ordered)>1:
-            st.caption(f'如本期缺项，可切换至 {ordered[1]} 查阅上期原值。')
+        for period,tab in zip(ordered,st.tabs(ordered)):
+            with tab:
+                published,source,rows=periods[period]
+                st.caption(f'报告期：{period} · 披露日期：{published}。经人工核对的披露数据，后续报告需补录。')
+                if code=='601318':
+                    st.caption('各行分别对应保险子公司，集团层面指标需另行核对。')
+                st.dataframe(pd.DataFrame(rows,columns=disclosure['columns']),hide_index=True)
+                st.link_button('查看所选报告期原文',source)
         st.caption('仅展示披露数据，暂未纳入综合评分。')
 
 
@@ -2505,7 +2503,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.28')
+st.markdown('### 股债性价比 ✨ V7.1.29')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

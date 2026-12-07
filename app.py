@@ -81,6 +81,7 @@ def clear_result_on_next_render():
 
 
 def invalidate_request():
+    st.session_state.pop('watch_export_view', None)
     st.session_state.pop('active_query_v715', None)
     st.session_state.pop('submitted_stock_v715', None)
     clear_result_on_next_render()
@@ -2222,12 +2223,38 @@ def watch_security_names(keys):
     return names
 
 
+def watch_export(table, category, group, order, as_of):
+    # A full Streamlit rerun rebuilds this frame from the currently visible view.
+    # The widget key prevents a click intended for an old view from being reused.
+    scope=(category,group,order,as_of)
+    digest=hashlib.sha256(table.to_json(orient='split',date_format='iso',double_precision=15).encode()).hexdigest()
+    fingerprint=(scope,digest)
+    state=st.session_state.get('watch_export_view')
+    if not state or state['fingerprint']!=fingerprint:
+        state={'fingerprint':fingerprint,'id':uuid.uuid4().hex}
+        st.session_state['watch_export_view']=state
+    request_id=state['id']
+    format_requested=export_format(request_id)
+    if format_requested is None or st.session_state.get('watch_export_view')!=state:
+        return
+    data=table.copy()
+    data.insert(0,'证券类型',category)
+    data.insert(1,'请求编号',request_id)
+    data.insert(2,'查询时间',as_of if as_of!='尚未查询' else None)
+    if '日期' not in data:
+        data['日期']=None
+    export_file(data,'watchlist',request_id,format_requested,
+                tuple(c for c in ('ERP','历史ERP','历史分位') if c in data))
+
+
 def watch_page(years):
     if st.session_state.get("ext_notice"): st.success(st.session_state.pop("ext_notice"))
     external_import_page()
     data=st.session_state['watch_data']
     pools={'股票':favorites(),'ETF':[c for c in data if c.startswith('etf:')],'指数':[c for c in data if c.startswith('idx:')]}
     category=st.radio('收藏分类',list(pools),horizontal=True,key='watch_category',format_func=lambda c:f'{c} ({len(pools[c])})')
+    if not pools[category]:
+        st.session_state.pop('watch_export_view',None)
     if category!='股票':
         pool=pools[category]
         st.caption(f'已收藏 {len(pool)} 个{category} · '+('☁️ 云端账号保存' if 'cloud_auth' in st.session_state else '游客临时收藏'))
@@ -2237,12 +2264,14 @@ def watch_page(years):
         with st.expander('分组筛选'):
             group=st.selectbox('查看分组',['全部分组']+sorted(set(data[c] for c in pool)),key='typed_group_'+category)
         visible=[c for c in pool if group=='全部分组' or data[c]==group]
-        if not visible: st.info('此分组暂无品种'); return
+        if not visible:
+            st.session_state.pop('watch_export_view',None)
+            st.info('此分组暂无品种'); return
         listed=pd.DataFrame({'名称':[names.get(c,'名称暂未获取') for c in visible],
                              '分组':[data[c] for c in visible],
                              '代码':[c.split(':')[1] for c in visible]})
         st.dataframe(listed,hide_index=True)
-        with st.expander('导出自选数据'): export_buttons(listed,'watchlist_'+category)
+        with st.expander('导出自选数据'): watch_export(listed,category,group,'收藏顺序','尚未查询')
         selected=st.selectbox('选择'+category,['']+visible,format_func=lambda c:f'{names.get(c,"名称暂未获取")} ({c.split(":")[1]})' if c else '请选择',key='typed_watch_'+category)
         if selected:
             with st.expander('管理收藏分组'):
@@ -2276,7 +2305,9 @@ def watch_page(years):
     else: table=table.set_index('代码').reindex(pool).reset_index()
     if group!='全部分组': table=table[table['分组']==group]
     table=table.reset_index(drop=True)
-    if table.empty: st.info('此分组暂无股票'); return
+    if table.empty:
+        st.session_state.pop('watch_export_view',None)
+        st.info('此分组暂无股票'); return
     display=table[[c for c in ['名称','ERP','历史分位','ERP日变化','分位日变化','分组','代码','日期','状态'] if c in table]].copy()
     for col in ['ERP','历史ERP','历史分位']:
         if col in display: display[col]=display[col].map(lambda v:f'{v:.2f}%' if pd.notna(v) else '—')
@@ -2285,7 +2316,7 @@ def watch_page(years):
     st.caption('日变化单位：百分点；与上一有效ERP日期比较。')
     st.caption(f'本次查询日期：{saved[1]}｜成功 {len(histories)}/{len(pool)}')
     event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='watch_table_'+order+'_'+group+'_'+','.join(pool))
-    with st.expander('导出自选数据'): export_buttons(table,'watchlist')
+    with st.expander('导出自选数据'): watch_export(table,category,group,order,saved[1])
     fallback=st.selectbox('选择自选股票',table['代码'].tolist(),format_func=lambda c:f'{names[c]} {c}' if c in names else c,key='watch_detail')
     selected=event.selection.rows
     code=table.iloc[selected[0]]['代码'] if selected and selected[0]<len(table) else fallback
@@ -2404,7 +2435,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.23')
+st.markdown('### 股债性价比 ✨ V7.1.24')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

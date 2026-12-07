@@ -1246,6 +1246,19 @@ def semiconductor_index_series():
     raise ValueError('中证指数暂未返回950125的历史点位')
 
 
+@st.cache_data(ttl=900,show_spinner=False)
+def chinext50_pe_reference():
+    payload=direct_get('国证指数滚动PE','https://www.cnindex.com.cn/index/indexList',
+                       {'channelCode':'-1','rows':'2000','pageNum':'1'})
+    rows=[row for row in payload['data']['rows'] if str(row.get('indexcode'))=='399673']
+    if len(rows)!=1 or rows[0].get('indexname')!='创业板50':
+        raise ValueError('国证回包未唯一确认创业板50身份')
+    pe=float(rows[0]['peDynamic'])
+    if not np.isfinite(pe) or pe<=0:
+        raise ValueError('国证回包无有效滚动市盈率')
+    return pe
+
+
 def index_valuation(code):
     if code=='950125':
         report_stage(60,'查询中证官方指数点位及估值')
@@ -1343,7 +1356,20 @@ def security_panel(key,years,export_history=False,display_name=None):
             if x.attrs.get('short_history'):
                 st.info('暂取得近期指数数据。历史分位和区间统计仅在满足各自样本要求时显示。')
             show(x,INDEX_NAMES.get(target,target),years)
-        except Exception as e: st.warning('指数估值暂不可用：'+str(e)[:160])
+        except Exception as e:
+            if target=='399673':
+                st.warning('创业板50的历史估值暂不可用，行情可正常查看。')
+                try:
+                    reference=chinext50_pe_reference()
+                except Exception:
+                    st.caption('国证指数滚动市盈率参考暂未取得。')
+                else:
+                    st.metric('滚动市盈率参考',f'{reference:.2f} 倍')
+                    st.caption('来源：国证指数 · 399673 创业板50。估值日期未核验，此参考值不参与 ERP 或历史分位计算。')
+                with st.expander('历史估值接口详情'):
+                    st.write(str(e)[:160])
+            else:
+                st.warning('指数估值暂不可用：'+str(e)[:160])
     else: st.info('跟踪指数：'+ETF_TRACK_NAMES.get(code,'未确认')+'；指数代码或估值接口待核验，暂只展示基金价格。')
     st.caption('ETF及指数独立评分、回测尚待接入。')
 
@@ -2503,7 +2529,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.29')
+st.markdown('### 股债性价比 ✨ V7.1.30')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

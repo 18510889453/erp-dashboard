@@ -257,7 +257,7 @@ def test_finance_statement_details_keep_period_and_source():
     }))
     details = namespace["finance_statement_details"]([
         ("东方财富资产负债表", balance), ("东方财富现金流量表", cash),
-        ("东方财富指标", roe), ("东方财富利润表", profit),
+        ("东方财富指标", roe), ("东方财富利润表（近期）", profit),
     ], "603773")
     rows = {entry["指标"]: entry for entry in details}
     assert rows["经营现金流"]["证券代码"] == "603773"
@@ -278,7 +278,7 @@ def test_finance_statement_details_keep_period_and_source():
     assert set(matched) == {"经营现金流", "ROE", "收入"}
     assert matched["收入"]["数值"] == 1_000_000.
     assert matched["收入"]["来源字段"] == "OPERATE_INCOME"
-    assert rows["营业总收入"]["数值"] == 1_200_000.
+    assert "营业总收入" not in rows
     assert matched["经营现金流"]["数值"] == 33_775_042.65
     assert not supplements(details, "600519", report, notice)
     assert not supplements(details, "603773", report, pd.NaT)
@@ -302,7 +302,7 @@ def test_finance_deadline_returns_completed_statements():
         def submit(self, fetch, code, api, kwargs):
             if api == "stock_financial_analysis_indicator_em":
                 assert kwargs == {"symbol": "603773.SH", "indicator": "按报告期"}
-            if api.endswith("cash_flow_sheet_by_report_em"):
+            if api == "recent_financial_statement" and kwargs.get("statement") == "cash":
                 future=Future()
                 future.set_result(frame)
                 return future
@@ -323,10 +323,46 @@ def test_finance_deadline_returns_completed_statements():
     exec(compile(ast.Module(body=[source], type_ignores=[]), "finance_fetch", "exec"), namespace)
     result=namespace["finance_fetch"]("603773")
     assert result.iloc[-1]["经营现金流"] == -5
-    assert result.attrs["storage_status"] == "东方财富现金流量表"
-    assert sum("超过本次等待时限" in item for item in result.attrs["attempts"]) == 4
-    assert slots.acquire(blocking=False)
+    assert result.attrs["storage_status"] == "东方财富现金流量表（近期）"
+    assert sum("超过本次等待时限" in item for item in result.attrs["attempts"]) == 5
     assert slots.acquire(blocking=False)
     assert not slots.acquire(blocking=False)
     in_flight.set_result(frame)
     assert slots.acquire(blocking=False)
+
+
+@pytest.mark.parametrize(("statement", "prefix"), [("profit", "lrb"), ("cash", "xjllb")])
+def test_recent_financial_statement_limits_dates_and_rejects_identity_mismatch(statement, prefix):
+    import re
+
+    nodes = [node for node in ast.parse(SOURCE).body
+             if isinstance(node, ast.FunctionDef)
+             and node.name in {"recent_financial_statement", "finance_source"}]
+    requested = []
+    report_days = ["2026-09-30", "2026-06-30", "2026-03-31",
+                   "2025-12-31", "2025-09-30", "2025-06-30"]
+    row = {"SECURITY_CODE": "600519", "REPORT_DATE": report_days[0]}
+
+    def fake_get(label, url, params, encoding=None):
+        if url.endswith("/Index"):
+            assert params["code"] == "sh600519"
+            return '<input id="hidctype" value="4">'
+        if url.endswith(f"/{prefix}DateAjaxNew"):
+            return {"data": [{"REPORT_DATE": day} for day in reversed(report_days)]}
+        assert url.endswith(f"/{prefix}AjaxNew")
+        requested.append(params)
+        return {"data": [row.copy()]}
+
+    namespace = {"pd": pd, "re": re, "direct_get": fake_get,
+                 "finance_normalize": lambda frame: frame}
+    exec(compile(ast.Module(body=nodes, type_ignores=[]), "finance_source", "exec"), namespace)
+    fetch = namespace["finance_source"]
+    assert not fetch("600519", "recent_financial_statement", {"symbol": "SH600519", "statement": statement}).empty
+    assert requested[0]["dates"].split(",") == report_days[:5]
+    assert requested[0]["reportType"] == "1"
+    row["SECURITY_CODE"] = "603773"
+    with pytest.raises(ValueError, match="证券代码"):
+        fetch("600519", "recent_financial_statement", {"symbol": "SH600519", "statement": statement})
+    row.update(SECURITY_CODE="600519", REPORT_DATE=report_days[-1])
+    with pytest.raises(ValueError, match="报告期"):
+        fetch("600519", "recent_financial_statement", {"symbol": "SH600519", "statement": statement})

@@ -4,3 +4,8 @@ pandas>=2.0,<3
 numpy>=1.24,<3
 plotly>=5.20,<7
 openpyxl>=3.1
+
+baostock>=0.8.9,<0.9
+requests>=2.31,<3
+rqdatac>=3.8,<4
+jqdatasdk>=1.9,<2

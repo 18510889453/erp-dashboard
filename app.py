@@ -1200,8 +1200,8 @@ def index_valuation(code):
     if '历史快照' in p.attrs.get('storage_status',''): x.attrs['storage_status']=p.attrs['storage_status']
     return x
 
-def security_panel(key,years,export_history=False):
-    kind,code=key.split(':'); names=typed_names({}); title=names.get(key,key)
+def security_panel(key,years,export_history=False,display_name=None):
+    kind,code=key.split(':'); names=typed_names({}); title=display_name or names.get(key,code)
     st.subheader(title+' · '+code)
     favorite_button(key,'typed_favorite_'+key)
     fetch=lambda:security_history(kind,code)
@@ -2018,22 +2018,55 @@ def external_import_page():
                 st.session_state.pop('watch_result',None); st.session_state.pop('ext_result',None)
                 st.session_state['ext_notice']=f'已新增 {len(updated)-len(data)} 只股票'; st.rerun()
 
+def watch_quote_symbol(key):
+    kind, _, code = key.rpartition(':')
+    if not re.fullmatch(r'[0-9]{6}', code):
+        return None
+    if kind == 'idx':
+        if code.startswith('399'):
+            return 'sz'+code
+        if code.startswith(('000','950')):
+            return 'sh'+code
+    elif kind == 'etf':
+        if code.startswith('15'):
+            return 'sz'+code
+        if code.startswith(('51','56','58')):
+            return 'sh'+code
+    elif kind == '':
+        return quote_symbol(code)
+    return None
+
+
 @st.cache_data(ttl=600,show_spinner=False)
-def watch_stock_names(codes):
-    names={**FALLBACK_NAMES,'601088':'中国神华','300085':'银之杰',
-           '300429':'强力新材','301489':'思泉新材','603773':'沃格光电'}
-    missing=[code for code in codes if code not in names]
-    for offset in range(0,len(missing),80):
-        batch=missing[offset:offset+80]
+def watch_security_names(keys):
+    fallback=typed_names({**FALLBACK_NAMES,'601088':'中国神华','300085':'银之杰',
+                          '300429':'强力新材','301489':'思泉新材','603773':'沃格光电'})
+    names={key:fallback[key] for key in keys if key in fallback}
+    by_symbol={}
+    for key in keys:
+        if key in names:
+            continue
+        symbol=watch_quote_symbol(key)
+        if symbol:
+            by_symbol.setdefault(symbol,[]).append(key)
+    symbols=[symbol for symbol, matches in by_symbol.items() if len(matches)==1]
+    for offset in range(0,len(symbols),80):
+        batch=symbols[offset:offset+80]
         try:
-            raw=direct_get('腾讯自选名称','https://qt.gtimg.cn/q='+','.join(map(quote_symbol,batch)),encoding='gbk')
-            quotes=parse_qq_quotes(raw)
-            for code,name in quotes[['代码','名称']].itertuples(index=False,name=None):
-                name=name.strip()
-                if code in batch and name and not name.isdigit():
-                    names[code]=name
+            raw=direct_get('腾讯自选名称','https://qt.gtimg.cn/q='+','.join(batch),encoding='gbk')
         except Exception:
             continue
+        candidates={}
+        for symbol, body in re.findall(r'v_((?:sh|sz|bj)[0-9]{6})="([^"]*)"',raw):
+            fields=body.split('~')
+            if symbol not in batch or len(fields)<3 or fields[2]!=symbol[2:]:
+                continue
+            name=fields[1].strip()
+            if name and not name.isdigit():
+                candidates.setdefault(symbol,set()).add(name)
+        for symbol, values in candidates.items():
+            if len(values)==1:
+                names[by_symbol[symbol][0]]=next(iter(values))
     return names
 
 
@@ -2048,18 +2081,23 @@ def watch_page(years):
         st.caption(f'已收藏 {len(pool)} 个{category} · '+('☁️ 云端账号保存' if 'cloud_auth' in st.session_state else '游客临时收藏'))
         if not pool:
             st.info(f'暂无{category}收藏，可通过上方导入添加。'); return
-        names=typed_names({})
+        names=watch_security_names(tuple(sorted(pool)))
         with st.expander('分组筛选'):
             group=st.selectbox('查看分组',['全部分组']+sorted(set(data[c] for c in pool)),key='typed_group_'+category)
         visible=[c for c in pool if group=='全部分组' or data[c]==group]
         if not visible: st.info('此分组暂无品种'); return
-        selected=st.selectbox('选择'+category,['']+visible,format_func=lambda c:f'{names.get(c,c.split(":")[1])} ({c.split(":")[1]})' if c else '请选择',key='typed_watch_'+category)
+        listed=pd.DataFrame({'名称':[names.get(c,'名称暂未获取') for c in visible],
+                             '分组':[data[c] for c in visible],
+                             '代码':[c.split(':')[1] for c in visible]})
+        st.dataframe(listed,hide_index=True)
+        with st.expander('导出自选数据'): export_buttons(listed,'watchlist_'+category)
+        selected=st.selectbox('选择'+category,['']+visible,format_func=lambda c:f'{names.get(c,"名称暂未获取")} ({c.split(":")[1]})' if c else '请选择',key='typed_watch_'+category)
         if selected:
             with st.expander('管理收藏分组'):
                 new_group=st.text_input('移动至分组',value=data[selected],max_chars=40,key='group_'+selected)
                 if st.button('保存分组',key='save_group_'+selected):
                     updated=data.copy(); updated[selected]=new_group.strip() or '默认分组'; save_watch(updated); st.rerun()
-            security_panel(selected,years)
+            security_panel(selected,years,display_name=names.get(selected,"名称暂未获取"))
         return
     pool=favorites()
     if 'cloud_auth' in st.session_state: st.caption(f'已收藏 {len(pool)} 只股票 · ☁️ 云端账号保存')
@@ -2072,7 +2110,7 @@ def watch_page(years):
     if refresh: saved=monitor_data(pool,True)
     if saved is None or saved[0]!=pool:
         saved=(pool,'尚未查询',pd.DataFrame({'代码':pool,'状态':'待查询'}),{},0)
-    names=watch_stock_names(tuple(sorted(pool)))
+    names=watch_security_names(tuple(sorted(pool)))
     if st.checkbox('加载完整股票名称库',key='watch_load_names'):
         directory,_=stock_names()
         names={**names,**{code:name for code,name in directory.items() if name and not name.isdigit()}}
@@ -2214,7 +2252,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.20')
+st.markdown('### 股债性价比 ✨ V7.1.21')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

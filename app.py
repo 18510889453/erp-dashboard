@@ -2018,6 +2018,25 @@ def external_import_page():
                 st.session_state.pop('watch_result',None); st.session_state.pop('ext_result',None)
                 st.session_state['ext_notice']=f'已新增 {len(updated)-len(data)} 只股票'; st.rerun()
 
+@st.cache_data(ttl=600,show_spinner=False)
+def watch_stock_names(codes):
+    names={**FALLBACK_NAMES,'601088':'中国神华','300085':'银之杰',
+           '300429':'强力新材','301489':'思泉新材','603773':'沃格光电'}
+    missing=[code for code in codes if code not in names]
+    for offset in range(0,len(missing),80):
+        batch=missing[offset:offset+80]
+        try:
+            raw=direct_get('腾讯自选名称','https://qt.gtimg.cn/q='+','.join(map(quote_symbol,batch)),encoding='gbk')
+            quotes=parse_qq_quotes(raw)
+            for code,name in quotes[['代码','名称']].itertuples(index=False,name=None):
+                name=name.strip()
+                if code in batch and name and not name.isdigit():
+                    names[code]=name
+        except Exception:
+            continue
+    return names
+
+
 def watch_page(years):
     if st.session_state.get("ext_notice"): st.success(st.session_state.pop("ext_notice"))
     external_import_page()
@@ -2053,10 +2072,12 @@ def watch_page(years):
     if refresh: saved=monitor_data(pool,True)
     if saved is None or saved[0]!=pool:
         saved=(pool,'尚未查询',pd.DataFrame({'代码':pool,'状态':'待查询'}),{},0)
-    names=dict(FALLBACK_NAMES)
-    if st.checkbox('加载完整股票名称库',key='watch_load_names'): names,_=stock_names()
+    names=watch_stock_names(tuple(sorted(pool)))
+    if st.checkbox('加载完整股票名称库',key='watch_load_names'):
+        directory,_=stock_names()
+        names={**names,**{code:name for code,name in directory.items() if name and not name.isdigit()}}
     table=saved[2].copy(); histories=saved[3]
-    table.insert(0,'名称',table['代码'].map(names).fillna(table['代码']))
+    table.insert(0,'名称',table['代码'].map(names).fillna('名称暂未获取'))
     table['分组']=table['代码'].map(data)
     with st.expander('分组与排序'):
         group=st.selectbox('查看分组',['全部分组']+sorted(set(data[c] for c in pool)),key='watch_group')
@@ -2075,7 +2096,7 @@ def watch_page(years):
     st.caption(f'本次查询日期：{saved[1]}｜成功 {len(histories)}/{len(pool)}')
     event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='watch_table_'+order+'_'+group+'_'+','.join(pool))
     with st.expander('导出自选数据'): export_buttons(table,'watchlist')
-    fallback=st.selectbox('选择自选股票',table['代码'].tolist(),format_func=lambda c:f'{names.get(c,c)} {c}',key='watch_detail')
+    fallback=st.selectbox('选择自选股票',table['代码'].tolist(),format_func=lambda c:f'{names[c]} {c}' if c in names else c,key='watch_detail')
     selected=event.selection.rows
     code=table.iloc[selected[0]]['代码'] if selected and selected[0]<len(table) else fallback
     new_group=st.text_input('移动至分组（可输入新分组）',value=data.get(code,'默认分组'),max_chars=40,key='group_'+code)
@@ -2193,7 +2214,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.19 · 950125 修复')
+st.markdown('### 股债性价比 ✨ V7.1.20')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

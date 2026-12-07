@@ -16,6 +16,21 @@ def stock_symbol(code):
     return f"{code}.{market}"
 
 
+def tushare_error(result):
+    message = str(result.get("msg") or "").casefold()
+    code = result.get("code")
+    code_label = str(code) if type(code) is int else "未知"
+    if any(word in message for word in ("token", "令牌", "认证失败")):
+        reason = "凭证未获接受，请检查 Token 是否有效"
+    elif any(word in message for word in ("频次", "频率", "每分钟", "每小时", "次/分钟", "上限", "限流", "quota", "rate limit")):
+        reason = "调用频率或额度受限"
+    elif any(word in message for word in ("权限", "积分", "permission")):
+        reason = "当前账号无接口权限，请核对积分或接口授权"
+    else:
+        reason = "供应商拒绝请求，原因未分类"
+    return f"Tushare 错误码 {code_label} · {reason}"
+
+
 def tushare(api, symbol, fields, **params):
     token = os.environ.get("TUSHARE_TOKEN")
     if not token:
@@ -29,7 +44,7 @@ def tushare(api, symbol, fields, **params):
     response.raise_for_status()
     result = response.json()
     if result.get("code") != 0:
-        raise ValueError("Tushare 请求被拒绝，请检查权限与配额")
+        raise ValueError(tushare_error(result))
     data = result.get("data") or {}
     frame = pd.DataFrame(data.get("items"), columns=data.get("fields"))
     if frame.empty or not set(fields).issubset(frame):
@@ -37,6 +52,39 @@ def tushare(api, symbol, fields, **params):
     if not frame.ts_code.eq(symbol).all():
         raise ValueError("Tushare 回包证券身份不一致")
     return frame
+
+
+def tushare_probe(end):
+    start = (pd.Timestamp(end) - pd.Timedelta(days=14)).strftime("%Y%m%d")
+    jobs = (
+        ("利润表", "income", "600519.SH", "end_date", "revenue",
+         {"period": "20260930", "report_type": "1"}),
+        ("资产负债表", "balancesheet", "600519.SH", "end_date", "total_assets",
+         {"period": "20260930", "report_type": "1"}),
+        ("现金流量表", "cashflow", "600519.SH", "end_date", "n_cashflow_act",
+         {"period": "20260930", "report_type": "1"}),
+        ("ETF 日线", "fund_daily", "588170.SH", "trade_date", "close",
+         {"start_date": start, "end_date": end}),
+        ("指数估值", "index_dailybasic", "399673.SZ", "trade_date", "pe_ttm",
+         {"start_date": start, "end_date": end}),
+    )
+    results = []
+    for label, api, symbol, day, metric, params in jobs:
+        try:
+            data = tushare(api, symbol, ["ts_code", day, metric], **params)
+            valid = data.loc[pd.to_numeric(data[metric], errors="coerce").notna()]
+            status = "返回有效字段" if not valid.empty else "字段无有效数值"
+            latest = str(valid[day].max()) if not valid.empty else "—"
+        except requests.Timeout:
+            status, latest = "请求超时", "—"
+        except requests.HTTPError as exc:
+            status, latest = f"HTTP {exc.response.status_code}" if exc.response is not None else "HTTP 请求失败", "—"
+        except requests.RequestException:
+            status, latest = "网络连接失败或响应格式无效", "—"
+        except ValueError as exc:
+            status, latest = (str(exc) if str(exc).startswith("Tushare ") else "响应未通过数据校验"), "—"
+        results.append({"接口": label, "证券代码": symbol, "结果": status, "数据日期或报告期": latest})
+    return results
 
 
 def index_series(provider, code, end):

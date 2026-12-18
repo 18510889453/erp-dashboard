@@ -30,7 +30,7 @@ def daily(tmp_path):
     row = dict(indexcode="399673", indexname="创业板50", closeingPoint=2336.2086, peDynamic=20.5185)
     def get(label, url, params=None):
         return {"code": 200, "data": 1797436800000 if url.endswith("queryDay") else [row]}
-    env = dict(globals(), st=MagicMock(), direct_get=get, DB_PATH=tmp_path/"test.db",
+    env = dict(globals(), archived_cni_rows=lambda: [], st=MagicMock(), direct_get=get, DB_PATH=tmp_path/"test.db",
                daily_cutoff=lambda: day + pd.Timedelta(days=1), expected_weekday=lambda: day,
                bond=lambda: pd.DataFrame({"date":[day], "bond":[1.4908]}))
     exec(compile(ast.Module(body=functions, type_ignores=[]), "app.py", "exec"), env)
@@ -95,3 +95,21 @@ def test_only_export_is_fragment():
     functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
     assert not functions["batch_metrics"].decorator_list
     assert [ast.unparse(d) for d in functions["batch_export"].decorator_list] == ["st.fragment"]
+
+
+def test_archive_restores_missing_day(daily):
+    env, prices, row = daily
+    prices.loc[pd.Timestamp("2026-12-04")] = 2331.877
+    env["archived_cni_rows"] = lambda: [dict(date="2026-12-04", close=2331.8769, pe=20.2847)]
+    env["show_cni_daily"](prices.sort_index())
+    assert env["db_read"]("idx:399673:cni:ttm:v1")[0].pe.tolist() == [20.2847,20.5185]
+
+
+def test_archive_rejects_repeated_days_and_wrong_identity():
+    from cni_archive import verify
+    row = dict(date="2026-12-04", close=2331.8769, pe=20.2847)
+    doc = dict(identity="idx:399673", source="cnindex/running/peDynamic", rows=[row,row])
+    with pytest.raises(ValueError):
+        verify(doc)
+    with pytest.raises(ValueError):
+        verify(dict(doc, rows=[row], identity="idx:399006"))

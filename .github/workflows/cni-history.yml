@@ -1,0 +1,34 @@
+name: Archive verified ChiNext 50 valuations
+on:
+  schedule:
+    - cron: '23 1,13 * * 1-5'
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['cni_archive.py', '.github/workflows/cni-history.yml']
+permissions:
+  contents: write
+concurrency:
+  group: cni-history
+  cancel-in-progress: false
+jobs:
+  archive:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          ref: data/cni-history
+          path: archive
+      - run: python3 cni_archive.py archive/399673.json
+      - working-directory: archive
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -- 399673.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Archive verified 399673 close and valuation"
+            git push origin HEAD:data/cni-history
+          fi

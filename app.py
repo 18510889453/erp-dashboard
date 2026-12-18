@@ -2623,7 +2623,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.32')
+st.markdown('### 股债性价比 ✨ V7.1.33')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')
@@ -3036,6 +3036,24 @@ def invalidate_batch():
 
 
 @st.fragment
+def batch_metrics(x):
+    day = x.close.last_valid_index()
+    latest = x.loc[day]
+    raw = latest.get('pe_raw', latest.pe)
+    pe = float(raw) if pd.notna(raw) and np.isfinite(raw) else np.nan
+    spread = np.nan
+    status = quality_status(x)
+    if pe < 0:
+        status = '亏损（负PE，普通ERP不适用）'
+        if pd.notna(latest.bond) and np.isfinite(latest.bond):
+            spread = 100 / pe - latest.bond
+    elif pd.isna(pe) or pe == 0:
+        status = '过期ERP（当日PE缺失或无效）'
+    elif pd.isna(latest.erp):
+        status = '过期ERP（缺同日国债数据）'
+    return {'当日PE': pe, '亏损收益率差': spread, '状态': status}
+
+
 def batch_export(table, pool, batch_id):
     format_requested = export_format(batch_id)
     if format_requested is None:
@@ -3114,7 +3132,7 @@ def main(stock_controls):
                         if x.attrs.get('stock_code') != code or x.attrs.get('adjust') != '不复权':
                             raise ValueError('数据身份或价格口径不一致')
                         a=x.dropna(subset=['erp']).iloc[-1]
-                        return {'代码':code,'日期':str(date_label(a.name)),'行情日':date_label(x.close.last_valid_index()),'ERP日':date_label(a.name),'间隔自然日':(x.close.last_valid_index()-a.name).days,'ERP':a.erp if a.name==x.close.last_valid_index() else np.nan,'历史ERP':a.erp,'历史分位':a['rank'] if a.name==x.close.last_valid_index() else np.nan,'状态':('过期ERP（负PE或缺同日数据）' if a.name!=x.close.last_valid_index() else quality_status(x)),'耗时(秒)':round(time.monotonic()-tick,2),'行情来源':x.attrs.get('price_source',''),'估值来源':x.attrs.get('valuation_source',''),'国债来源':x.attrs.get('bond_source',''),'最新收盘价':x.close.dropna().iloc[-1]},x
+                        return {'代码':code,'日期':str(date_label(a.name)),'行情日':date_label(x.close.last_valid_index()),'ERP日':date_label(a.name),'间隔自然日':(x.close.last_valid_index()-a.name).days,'ERP':a.erp if a.name==x.close.last_valid_index() else np.nan,'历史ERP':a.erp,'历史分位':a['rank'] if a.name==x.close.last_valid_index() else np.nan,**batch_metrics(x),'耗时(秒)':round(time.monotonic()-tick,2),'行情来源':x.attrs.get('price_source',''),'估值来源':x.attrs.get('valuation_source',''),'国债来源':x.attrs.get('bond_source',''),'最新收盘价':x.close.dropna().iloc[-1]},x
                     except Exception as e:
                         return {'代码':code,'状态':str(e)[:150],'耗时(秒)':round(time.monotonic()-tick,2)},None
                 with ThreadPoolExecutor(max_workers=workers) as executor:
@@ -3132,7 +3150,7 @@ def main(stock_controls):
             if saved is not None and len(saved)==6 and saved[0]==pool:
                 table=saved[1]
                 st.caption(f'批次编号：{saved[5]}｜价格口径：不复权')
-                st.caption(f'行情历史返回：{len(saved[2])}｜当前ERP：{int(table["ERP"].notna().sum()) if "ERP" in table else 0}｜历史ERP过期：{int(table["状态"].astype(str).str.startswith("过期ERP").sum())}｜未返回历史：{len(pool)-len(saved[2])}')
+                st.caption(f'行情历史返回：{len(saved[2])}｜当前ERP：{int(table["ERP"].notna().sum()) if "ERP" in table else 0}｜负PE：{int(table["当日PE"].lt(0).sum()) if "当日PE" in table else 0}｜历史ERP过期：{int(table["状态"].astype(str).str.startswith("过期ERP").sum())}｜未返回历史：{len(pool)-len(saved[2])}')
                 order=st.selectbox('排序',['原完成顺序','ERP','历史分位'])
                 if order in table.columns: table=table.sort_values(order,ascending=False,na_position='last')
                 names=st.session_state.get('batch_names',FALLBACK_NAMES)
@@ -3148,8 +3166,10 @@ def main(stock_controls):
                 table.insert(0,'名称',table['代码'].map(names).fillna(table['代码']))
                 histories=saved[2]
                 st.caption(f"取得历史 {len(histories)}/{len(pool)} 只｜当日ERP {int(table['ERP'].notna().sum()) if 'ERP' in table else 0} 只｜耗时 {saved[3]:.1f} 秒｜最多 {saved[4] if len(saved)>4 else 3} 只并行｜点击表格行查看走势图")
-                display=table[[c for c in ['名称','ERP','历史分位','代码','行情日','ERP日','间隔自然日','历史ERP','状态','耗时(秒)','行情来源','估值来源'] if c in table]].copy()
-                for col in ['ERP','历史ERP','历史分位']:
+                display=table[[c for c in ['名称','代码','当日PE','ERP','历史分位','状态','亏损收益率差','行情日','ERP日','间隔自然日','历史ERP','耗时(秒)','行情来源','估值来源'] if c in table]].copy()
+                if '当日PE' in display:
+                    display['当日PE'] = display['当日PE'].map(lambda v: f'{v:.2f}' if pd.notna(v) else '—')
+                for col in ['ERP','历史ERP','历史分位','亏损收益率差']:
                     if col in display: display[col]=display[col].map(lambda v:f'{v:.2f}%' if pd.notna(v) else '—')
                 event=st.dataframe(display,hide_index=True,on_select='rerun',selection_mode='single-row',key='batch_table_'+order+'_'+','.join(pool))
                 batch_export(table,pool,saved[5])

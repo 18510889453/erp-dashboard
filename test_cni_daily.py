@@ -12,13 +12,13 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from engine import combine
+
 
 
 @pytest.fixture
 def daily(tmp_path):
     source = ast.parse(Path(__file__).with_name("app.py").read_text())
-    names = {"cni_daily_quote", "checked_cni_quote", "show_cni_daily",
+    names = {"combine", "batch_metrics", "quality_status", "cni_daily_quote", "checked_cni_quote", "show_cni_daily",
              "snapshot", "db_connect", "db_write", "db_read", "storage_note", "date_label"}
     functions = [node for node in source.body if isinstance(node, ast.FunctionDef) and node.name in names]
     for node in functions:
@@ -68,3 +68,22 @@ def test_date_rollover(daily):
                                              (1797436800000, [row], 1797523200000)])
     with pytest.raises(ValueError, match="更新中"):
         env["show_cni_daily"](prices)
+
+
+@pytest.mark.parametrize("pe,rate,status", [
+    (-23.93758128,1.4908,"亏损"), (np.nan,1.4908,"过期ERP（当日PE"),
+    (20,np.nan,"过期ERP（缺同日国债"), (20,1.4908,"未独立核验")])
+def test_batch_metrics(daily, pe, rate, status):
+    env, prices, _ = daily
+    dates = prices.index
+    values = env["combine"](prices.rename_axis("date").reset_index(),
+                            pd.DataFrame({"date":dates,"pe":[pe]}),
+                            pd.DataFrame({"date":dates,"bond":[rate]}))
+    metrics = env["batch_metrics"](values)
+    assert metrics["状态"].startswith(status)
+    if pe < 0:
+        assert metrics["当日PE"] == pe
+        assert metrics["亏损收益率差"] == pytest.approx(100 / pe - rate)
+        assert pd.isna(values.erp.iloc[0])
+    else:
+        assert pd.isna(metrics["亏损收益率差"])

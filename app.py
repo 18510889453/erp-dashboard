@@ -2623,7 +2623,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.33')
+st.markdown('### 股债性价比 ✨ V7.1.34')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')
@@ -3035,7 +3035,6 @@ def invalidate_batch():
     clear_result_on_next_render()
 
 
-@st.fragment
 def batch_metrics(x):
     day = x.close.last_valid_index()
     latest = x.loc[day]
@@ -3054,6 +3053,7 @@ def batch_metrics(x):
     return {'当日PE': pe, '亏损收益率差': spread, '状态': status}
 
 
+@st.fragment
 def batch_export(table, pool, batch_id):
     format_requested = export_format(batch_id)
     if format_requested is None:
@@ -3149,6 +3149,9 @@ def main(stock_controls):
             saved=st.session_state.get('batch_result')
             if saved is not None and len(saved)==6 and saved[0]==pool:
                 table=saved[1]
+                if '当日PE' not in table and saved[2]:
+                    st.info('旧批次未记录当日PE，请重新开始查询。')
+                    st.stop()
                 st.caption(f'批次编号：{saved[5]}｜价格口径：不复权')
                 st.caption(f'行情历史返回：{len(saved[2])}｜当前ERP：{int(table["ERP"].notna().sum()) if "ERP" in table else 0}｜负PE：{int(table["当日PE"].lt(0).sum()) if "当日PE" in table else 0}｜历史ERP过期：{int(table["状态"].astype(str).str.startswith("过期ERP").sum())}｜未返回历史：{len(pool)-len(saved[2])}')
                 order=st.selectbox('排序',['原完成顺序','ERP','历史分位'])

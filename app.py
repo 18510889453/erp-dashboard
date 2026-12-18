@@ -1153,6 +1153,7 @@ ETF_NAMES={'512880':'证券ETF国泰','588170':'科创半导体ETF','588080':'�
 # 950125 是基金招募说明书披露的跟踪指数。
 ETF_TRACK={'512880':'399975','588080':'000688','588170':'950125'}
 ETF_TRACK_NAMES={'512880':'中证全指证券公司指数','588170':'上证科创板半导体材料设备主题指数','588080':'上证科创板50成份指数'}
+INDEX_NAMES['950125']=ETF_TRACK_NAMES['588170']
 INDEX_NAMES['399975']='中证全指证券公司指数'
 def typed_names(names):
     return {**names,**{'idx:'+c:n for c,n in INDEX_NAMES.items()},**{'etf:'+c:n for c,n in ETF_NAMES.items()}}
@@ -1303,25 +1304,66 @@ def checked_cni_quote(prices, day, row):
                               static_pe=row.get('peStatic'), pb=row.get('pb'))])
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def archived_cni_rows():
+    from cni_archive import ARCHIVE_URL, read_json, verify
+    return verify(read_json(ARCHIVE_URL, timeout=6))
+
+
 def show_cni_daily(prices):
     key = 'idx:399673:cni:ttm:v1'
+    notices = []
     def fetch():
-        quote = checked_cni_quote(prices, *cni_daily_quote())
+        frames = []
         old = db_read(key)
-        if old is not None:
-            quote = pd.concat([old[0], quote], ignore_index=True)
-            quote = quote.drop_duplicates('date', keep='last').sort_values('date')
-        quote.attrs.update(dataset_identity='idx:399673', valuation_source='国证指数')
+        if old is not None and old[0].attrs.get('dataset_identity') == 'idx:399673':
+            frames.append(old[0])
+        try:
+            rows = archived_cni_rows()
+            restored = []
+            for record in rows:
+                day = pd.Timestamp(record['date'])
+                if day in prices.index and day < daily_cutoff():
+                    restored.append(checked_cni_quote(prices, day, {
+                        'closeingPoint':record['close'], 'peDynamic':record['pe'],
+                        'peStatic':record.get('static_pe'), 'pb':record.get('pb')}))
+            frames.extend(restored)
+        except Exception as error:
+            notices.append('云端归档读取或校验失败：' + str(error)[:100])
+        try:
+            frames.append(checked_cni_quote(prices, *cni_daily_quote()))
+            origin = '国证在线核验'
+        except Exception as error:
+            if len(frames) <= int(old is not None and old[0].attrs.get('dataset_identity') == 'idx:399673'):
+                raise
+            origin = '历史归档，在线估值未通过核验'
+            notices.append(origin + '：' + str(error)[:100])
+        quote = pd.concat(frames, ignore_index=True)
+        quote = quote.drop_duplicates('date', keep='last').sort_values('date')
+        quote.attrs.update(dataset_identity='idx:399673', valuation_source='国证指数', origin=origin)
         return quote
 
     history = snapshot(key, fetch, ttl=0, column='pe')
+    for notice in notices:
+        st.warning(notice)
     if history.attrs.get('dataset_identity') != 'idx:399673':
         raise ValueError('国证缓存身份不匹配')
     item = history.iloc[-1]
     day = item.date
     checked_cni_quote(prices, day, dict(closeingPoint=item.close, peDynamic=item.pe))
     st.caption(f'[国证指数](https://www.cnindex.com.cn/index.html) · 创业板50 · 估值日期 {date_label(day)}')
-    storage_note(history)
+    if '历史快照' in history.attrs.get('storage_status','') or '写入失败' in history.attrs.get('storage_status',''):
+        storage_note(history)
+    else:
+        st.caption(history.attrs.get('origin','本地历史快照'))
+    with st.expander('查看已保存的国证估值'):
+        saved = history.sort_values('date', ascending=False).copy()
+        days = prices.loc[saved.date.min():day].index
+        missing = days.difference(saved.date)
+        st.caption(f'已保存 {len(saved)} 天，期间另有 {len(missing)} 个行情日缺少估值。')
+        saved['date'] = saved.date.map(date_label)
+        st.dataframe(saved.rename(columns={'date':'日期','close':'收盘点位','pe':'滚动PE',
+                                           'static_pe':'静态PE','pb':'市净率'}), hide_index=True)
     if day < prices.index.max() or day < expected_weekday():
         st.warning('以下为历史估值，仅供对应日期参考。')
     st.metric('滚动市盈率', f'{item.pe:.4f} 倍')
@@ -2623,7 +2665,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.34')
+st.markdown('### 股债性价比 ✨ V7.1.35')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')
@@ -3065,7 +3107,7 @@ def batch_export(table, pool, batch_id):
         return
     data = table.copy()
     data.insert(0, '批次编号', batch_id)
-    export_file(data, 'pool', batch_id, format_requested, ('ERP', '历史ERP', '历史分位'))
+    export_file(data, 'pool', batch_id, format_requested, ('ERP', '历史ERP', '历史分位', '亏损收益率差'))
 
 
 def main(stock_controls):
@@ -3158,6 +3200,9 @@ def main(stock_controls):
                 if order in table.columns: table=table.sort_values(order,ascending=False,na_position='last')
                 names=st.session_state.get('batch_names',FALLBACK_NAMES)
                 names={**names,**search_names}
+                unresolved = tuple(code for code in pool if not names.get(code) or str(names[code]).isdigit())
+                if unresolved:
+                    names.update(watch_security_names(unresolved))
                 if any(code not in names for code in pool):
                     if st.button('补全证券名称',key='load_batch_names'):
                         with st.spinner('正在加载股票名称库'):

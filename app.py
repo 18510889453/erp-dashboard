@@ -1128,7 +1128,7 @@ def report_stage(value,text):
     callback=_progress_callback.get()
     if callback is not None: callback(value,text)
 
-def with_progress(fetch):
+def with_progress(fetch, *, failure_message="查询失败，进度已停止。"):
     started=time.monotonic()
     bar=st.progress(0,text='准备查询：检查缓存（阶段进度）')
     def update(value,text):
@@ -1140,7 +1140,8 @@ def with_progress(fetch):
         update(100,status)
         return result
     except Exception:
-        st.caption('查询失败，进度已停止。')
+        if failure_message:
+            st.caption(failure_message)
         raise
     finally:
         _progress_callback.reset(token)
@@ -1266,6 +1267,86 @@ def chinext50_pe_reference():
     return reference
 
 
+@st.cache_data(ttl=900, show_spinner=False)
+def cni_daily_quote():
+    base = 'https://www.cnindex.com.cn/index/'
+    def read_day():
+        result = direct_get('国证估值日期', base + 'queryDay')
+        if result.get('code') != 200 or not isinstance(result.get('data'), int):
+            raise ValueError('国证估值日期缺失')
+        stamp = pd.Timestamp(result['data'], unit='ms', tz='UTC').tz_convert('Asia/Shanghai')
+        return stamp.tz_localize(None).normalize()
+
+    day = read_day()
+    result = direct_get('国证深证指数估值', base + 'running', {'type': 0})
+    if result.get('code') != 200 or read_day() != day:
+        raise ValueError('国证估值更新中，请稍后重试')
+    rows = [row for row in result['data'] if str(row.get('indexcode')) == '399673']
+    if len(rows) != 1 or rows[0].get('indexname') != '创业板50':
+        raise ValueError('国证创业板50身份校验失败')
+    return day, rows[0]
+
+
+def checked_cni_quote(prices, day, row):
+    if prices.attrs.get('dataset_identity') != 'idx:399673':
+        raise ValueError('行情身份不匹配')
+    if day >= daily_cutoff() or day not in prices.index or day.weekday() >= 5:
+        raise ValueError('估值日缺少已收盘行情')
+    close = float(row['closeingPoint'])
+    pe = float(row['peDynamic'])
+    if not np.isfinite(pe) or pe <= 0:
+        raise ValueError('滚动市盈率无效')
+    if not np.isfinite(close) or close <= 0 or not np.isclose(
+            prices.at[day, 'close'], close, rtol=0, atol=0.0051):
+        raise ValueError('国证与行情源同日收盘点位不一致')
+    return pd.DataFrame([dict(date=day, close=close, pe=pe,
+                              static_pe=row.get('peStatic'), pb=row.get('pb'))])
+
+
+def show_cni_daily(prices):
+    key = 'idx:399673:cni:ttm:v1'
+    def fetch():
+        quote = checked_cni_quote(prices, *cni_daily_quote())
+        old = db_read(key)
+        if old is not None:
+            quote = pd.concat([old[0], quote], ignore_index=True)
+            quote = quote.drop_duplicates('date', keep='last').sort_values('date')
+        quote.attrs.update(dataset_identity='idx:399673', valuation_source='国证指数')
+        return quote
+
+    history = snapshot(key, fetch, ttl=0, column='pe')
+    if history.attrs.get('dataset_identity') != 'idx:399673':
+        raise ValueError('国证缓存身份不匹配')
+    item = history.iloc[-1]
+    day = item.date
+    checked_cni_quote(prices, day, dict(closeingPoint=item.close, peDynamic=item.pe))
+    st.caption(f'[国证指数](https://www.cnindex.com.cn/index.html) · 创业板50 · 估值日期 {date_label(day)}')
+    storage_note(history)
+    if day < prices.index.max() or day < expected_weekday():
+        st.warning('以下为历史估值，仅供对应日期参考。')
+    st.metric('滚动市盈率', f'{item.pe:.4f} 倍')
+    for label, field in [('静态市盈率', 'static_pe'), ('市净率', 'pb')]:
+        value = pd.to_numeric(item[field], errors='coerce')
+        if pd.notna(value) and np.isfinite(value) and value > 0:
+            st.metric(label, f'{value:.2f} 倍')
+    try:
+        rates = bond()
+        same_day = rates.loc[rates.date == day, ['date', 'bond']]
+        if len(same_day) != 1:
+            raise ValueError('缺少唯一的同日国债数据')
+        daily = combine(history[['date','close']].tail(1), history[['date','pe']].tail(1), same_day)
+        if not np.isfinite(daily.erp.iloc[0]):
+            raise ValueError('同日国债收益率无效')
+    except Exception as exc:
+        st.info('同日十年期国债收益率暂不可用，无法计算单日 ERP。')
+        with st.expander('国债数据详情'):
+            st.write(str(exc)[:160])
+    else:
+        st.metric('单日 ERP', f'{daily.erp.iloc[0]:.4f}%')
+        st.caption(f"同日十年期国债收益率 {daily.bond.iloc[0]:.4f}% · {rates.attrs.get('bond_source','国债历史数据')}")
+    st.caption('仅展示对应日期的估值，连续历史数据暂缺，暂不计算历史分位。')
+
+
 def index_valuation(code):
     if code=='950125':
         report_stage(60,'查询中证官方指数点位及估值')
@@ -1359,21 +1440,26 @@ def security_panel(key,years,export_history=False,display_name=None):
     if target:
         st.caption('指数估值：'+target+'（ETF展示跟踪指数估值，不是基金自身PE）' if kind=='etf' else '指数自身估值')
         try:
-            x=with_progress(lambda:index_valuation(target))
+            x=with_progress(lambda:index_valuation(target), failure_message=None)
             if x.attrs.get('short_history'):
                 st.info('暂取得近期指数数据。历史分位和区间统计仅在满足各自样本要求时显示。')
             show(x,INDEX_NAMES.get(target,target),years)
         except Exception as e:
             if target=='399673':
-                st.warning('创业板50的历史估值暂不可用，行情可正常查看。')
                 try:
-                    reference=chinext50_pe_reference()
-                except Exception:
-                    st.caption('国证指数滚动市盈率参考暂未取得。')
-                else:
-                    for label,value in reference.items():
-                        st.metric(f'{label}参考',f'{value:.2f} 倍')
-                    st.caption('来源：[国证指数 · 399673 创业板50](https://www.cnindex.com.cn/module/index-detail.html?act_menu=1&indexCode=399673)。估值日期未核验，以上参考值不参与 ERP 或历史分位计算。')
+                    show_cni_daily(p)
+                except (ValueError, KeyError, TypeError, RuntimeError, requests.RequestException, AttributeError, OverflowError) as daily_error:
+                    st.warning('单日估值未通过核验，行情可正常查看。')
+                    try:
+                        reference = chinext50_pe_reference()
+                    except Exception:
+                        st.caption('国证指数估值参考暂未取得。')
+                    else:
+                        for label, value in reference.items():
+                            st.metric(f'{label}参考', f'{value:.2f} 倍')
+                        st.caption('国证指数 · 399673 创业板50。日期未核验，仅供参考，不参与 ERP 或历史分位计算。')
+                    with st.expander('单日估值核验详情'):
+                        st.write(str(daily_error)[:160])
                 with st.expander('历史估值接口详情'):
                     st.write(str(e)[:160])
             else:
@@ -2537,7 +2623,7 @@ def red_divider():
 account_panel()
 init_watch()
 red_divider()
-st.markdown('### 股债性价比 ✨ V7.1.31')
+st.markdown('### 股债性价比 ✨ V7.1.32')
 # Match this fingerprint against app.py from the release commit independently.
 source_fingerprint = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 st.caption(f'部署源码指纹（SHA-256）· {source_fingerprint}')

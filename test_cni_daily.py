@@ -22,7 +22,8 @@ def daily(tmp_path):
              "snapshot", "db_connect", "db_write", "db_read", "storage_note", "date_label"}
     functions = [node for node in source.body if isinstance(node, ast.FunctionDef) and node.name in names]
     for node in functions:
-        node.decorator_list = []
+        if node.name == 'cni_daily_quote':
+            node.decorator_list = []
     day = pd.Timestamp("2026-12-17")
     prices = pd.DataFrame({"close": [2336.208]}, index=[day])
     prices.attrs["dataset_identity"] = "idx:399673"
@@ -87,3 +88,10 @@ def test_batch_metrics(daily, pe, rate, status):
         assert pd.isna(values.erp.iloc[0])
     else:
         assert pd.isna(metrics["亏损收益率差"])
+
+
+def test_only_export_is_fragment():
+    tree = ast.parse(Path(__file__).with_name("app.py").read_text())
+    functions = {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+    assert not functions["batch_metrics"].decorator_list
+    assert [ast.unparse(d) for d in functions["batch_export"].decorator_list] == ["st.fragment"]

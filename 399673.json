@@ -1,1 +1,27 @@
-{"identity":"idx:399673","source":"cnindex/running/peDynamic","rows":[{"date":"2026-12-04","close":2331.8769,"pe":20.2847,"static_pe":26.0413,"pb":3.79},{"date":"2026-12-17","close":2336.2086,"pe":20.5185,"static_pe":27.0224,"pb":3.89}]}
+{
+  "identity": "idx:399673",
+  "source": "cnindex/running/peDynamic",
+  "rows": [
+    {
+      "date": "2026-12-04",
+      "close": 2331.8769,
+      "pe": 20.2847,
+      "static_pe": 26.0413,
+      "pb": 3.79
+    },
+    {
+      "date": "2026-12-17",
+      "close": 2336.2086,
+      "pe": 20.5185,
+      "static_pe": 27.0224,
+      "pb": 3.89
+    },
+    {
+      "date": "2026-12-18",
+      "close": 2304.7405,
+      "pe": 20.2488,
+      "static_pe": 26.6703,
+      "pb": 3.84
+    }
+  ]
+}
